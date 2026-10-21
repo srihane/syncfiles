@@ -4,13 +4,17 @@
 set -e
 cd "$(dirname "$0")/.."
 
-cargo build --release
+# BIN permet de fournir un binaire déjà compilé (ex. universel, en CI).
+if [ -z "$BIN" ]; then
+  cargo build --release
+  BIN=target/release/syncfiles
+fi
 
 APP=dist/SyncFiles.app
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/syncfiles "$APP/Contents/MacOS/syncfiles"
+cp "$BIN" "$APP/Contents/MacOS/syncfiles"
 
 # Icône : rendu du SVG puis déclinaison aux tailles attendues par macOS.
 TMP=$(mktemp -d)

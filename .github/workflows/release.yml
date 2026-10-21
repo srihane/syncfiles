@@ -1,0 +1,105 @@
+# Construit les exécutables Windows, macOS et Linux.
+# - Pousser un tag « v* » (ex. v0.1.0) publie une Release GitHub avec les fichiers à télécharger.
+# - Le lancement manuel (onglet Actions → Release → Run workflow) produit les mêmes fichiers,
+#   téléchargeables en bas de la page du run, sans créer de Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Préparer le fichier
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/release/syncfiles.exe out/SyncFiles-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  macos:
+    name: macOS (universel Apple Silicon + Intel)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p out
+          lipo -create -output out/syncfiles \
+            target/aarch64-apple-darwin/release/syncfiles \
+            target/x86_64-apple-darwin/release/syncfiles
+      - name: Construire SyncFiles.app
+        run: BIN=out/syncfiles ./scripts/build-macos-app.sh
+      - name: Préparer les fichiers
+        run: |
+          ditto -c -k --keepParent dist/SyncFiles.app out/SyncFiles-macos.zip
+          tar -C out -czf out/syncfiles-macos-cli.tar.gz syncfiles
+          rm out/syncfiles
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/*
+
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Préparer le fichier
+        run: |
+          mkdir -p out
+          tar -C target/release -czf out/syncfiles-linux-x64.tar.gz syncfiles
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*
+
+  publish:
+    name: Publier la Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
+          body: |
+            ## Télécharger
+
+            | Système | Fichier |
+            |---|---|
+            | **Windows** | `SyncFiles-windows-x64.exe` — double-cliquez, l'interface s'ouvre dans le navigateur |
+            | **macOS** | `SyncFiles-macos.zip` — décompressez et glissez `SyncFiles.app` dans Applications |
+            | macOS (terminal) | `syncfiles-macos-cli.tar.gz` |
+            | **Linux** | `syncfiles-linux-x64.tar.gz` |
+
+            Au premier lancement, Windows SmartScreen ou macOS Gatekeeper peuvent avertir que l'application n'est pas signée :
+            Windows → « Informations complémentaires » → « Exécuter quand même » ;
+            macOS → clic droit sur SyncFiles.app → « Ouvrir ».
