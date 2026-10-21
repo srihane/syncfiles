@@ -1,0 +1,267 @@
+//! Interface web locale : fichiers statiques embarqués, API JSON et flux d'événements.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::{Stream, StreamExt};
+
+use crate::app::App;
+use crate::config::{ConflictPolicy, FolderMode};
+
+#[derive(RustEmbed)]
+#[folder = "ui/"]
+struct Assets;
+
+type AppState = State<Arc<App>>;
+
+struct ApiError(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+type ApiResult = Result<Json<Value>, ApiError>;
+
+fn ok() -> ApiResult {
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn serve(app: Arc<App>, listener: TcpListener) {
+    let router = Router::new()
+        .route("/api/state", get(state))
+        .route("/api/events", get(events))
+        .route("/api/me", post(set_name))
+        .route("/api/browse", get(browse))
+        .route("/api/folders", post(add_folder))
+        .route("/api/folders/:id", post(update_folder).delete(remove_folder))
+        .route("/api/folders/:id/share", post(share))
+        .route("/api/folders/:id/unshare", post(unshare))
+        .route("/api/folders/:id/rescan", post(rescan))
+        .route("/api/folders/:id/open", post(open_folder))
+        .route("/api/devices/pair", post(pair))
+        .route("/api/devices/:id", delete(remove_device))
+        .route("/api/pairings/:id", post(respond_pairing))
+        .route("/api/invitations/accept", post(accept_invitation))
+        .route("/api/invitations/decline", post(decline_invitation))
+        .route("/api/conflicts/resolve", post(resolve_conflict))
+        .fallback(static_file)
+        .layer(middleware::from_fn(local_only))
+        .with_state(app);
+    if let Err(e) = axum::serve(listener, router).await {
+        tracing::error!("serveur web : {e}");
+    }
+}
+
+/// Protège contre le « DNS rebinding » : seule une page servie en local peut parler à l'API.
+async fn local_only(req: Request, next: Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let hostname = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    if matches!(hostname, "localhost" | "127.0.0.1" | "[::1]") {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "accès local uniquement").into_response()
+    }
+}
+
+async fn static_file(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let (path, file) = match Assets::get(path) {
+        Some(f) => (path, f),
+        None => ("index.html", Assets::get("index.html").expect("ui/index.html")),
+    };
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, "no-cache".into())], file.data).into_response()
+}
+
+async fn state(State(app): AppState) -> Json<Value> {
+    Json(app.snapshot())
+}
+
+async fn events(State(app): AppState) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = BroadcastStream::new(app.events.subscribe()).map(|_| Ok(Event::default().event("changed").data("1")));
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn set_name(State(app): AppState, Json(b): Json<NameBody>) -> ApiResult {
+    app.set_name(&b.name)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    path: Option<String>,
+}
+
+async fn browse(Query(q): Query<BrowseQuery>) -> ApiResult {
+    let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
+    let path = match q.path.filter(|p| !p.trim().is_empty()) {
+        Some(p) if p.starts_with('~') => home.join(p.trim_start_matches('~').trim_start_matches('/')),
+        Some(p) => PathBuf::from(p),
+        None => home.clone(),
+    };
+    let mut dirs = Vec::new();
+    let mut rd = tokio::fs::read_dir(&path).await.map_err(|_| anyhow::anyhow!("Impossible d'ouvrir {}", path.display()))?;
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if e.file_type().await.is_ok_and(|t| t.is_dir()) {
+            dirs.push(json!({ "name": name, "path": e.path() }));
+        }
+    }
+    dirs.sort_by_key(|d| d["name"].as_str().unwrap_or("").to_lowercase());
+    Ok(Json(json!({ "path": path, "parent": path.parent(), "home": home, "dirs": dirs })))
+}
+
+#[derive(Deserialize)]
+struct AddFolder {
+    label: String,
+    path: String,
+    #[serde(default)]
+    shares: Vec<ShareBody>,
+}
+
+async fn add_folder(State(app): AppState, Json(b): Json<AddFolder>) -> ApiResult {
+    let id = app.add_folder(&b.label, &b.path, FolderMode::SendReceive).await?;
+    for s in b.shares {
+        app.share_folder(&id, &s.device_id, s.policy)?;
+    }
+    Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Deserialize)]
+struct UpdateFolder {
+    label: Option<String>,
+    paused: Option<bool>,
+    mode: Option<FolderMode>,
+}
+
+async fn update_folder(State(app): AppState, Path(id): Path<String>, Json(b): Json<UpdateFolder>) -> ApiResult {
+    app.update_folder(&id, b.label, b.paused, b.mode)?;
+    ok()
+}
+
+async fn remove_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    app.remove_folder(&id)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    device_id: String,
+    policy: ConflictPolicy,
+}
+
+async fn share(State(app): AppState, Path(id): Path<String>, Json(b): Json<ShareBody>) -> ApiResult {
+    app.share_folder(&id, &b.device_id, b.policy)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct DeviceBody {
+    device_id: String,
+}
+
+async fn unshare(State(app): AppState, Path(id): Path<String>, Json(b): Json<DeviceBody>) -> ApiResult {
+    app.unshare_folder(&id, &b.device_id);
+    ok()
+}
+
+async fn rescan(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    app.rescan(&id);
+    ok()
+}
+
+async fn open_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    let path = app.config.lock().folder(&id).map(|f| f.path.clone()).ok_or_else(|| anyhow::anyhow!("Dossier introuvable"))?;
+    open::that_detached(path)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    device_id: Option<String>,
+    address: Option<String>,
+}
+
+async fn pair(State(app): AppState, Json(b): Json<PairBody>) -> ApiResult {
+    match (b.device_id, b.address) {
+        (Some(id), _) => app.pair_with_device(&id).await?,
+        (None, Some(addr)) => app.pair_with(&addr).await?,
+        _ => return Err(anyhow::anyhow!("Indiquez une machine ou une adresse").into()),
+    }
+    ok()
+}
+
+async fn remove_device(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    app.remove_device(&id);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct RespondBody {
+    accept: bool,
+}
+
+async fn respond_pairing(State(app): AppState, Path(id): Path<String>, Json(b): Json<RespondBody>) -> ApiResult {
+    app.respond_pairing(&id, b.accept)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct InvitationBody {
+    device_id: String,
+    folder_id: String,
+    #[serde(default)]
+    path: String,
+    policy: Option<ConflictPolicy>,
+}
+
+async fn accept_invitation(State(app): AppState, Json(b): Json<InvitationBody>) -> ApiResult {
+    app.accept_invitation(&b.device_id, &b.folder_id, &b.path, b.policy).await?;
+    ok()
+}
+
+async fn decline_invitation(State(app): AppState, Json(b): Json<InvitationBody>) -> ApiResult {
+    app.decline_invitation(&b.device_id, &b.folder_id);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct ResolveBody {
+    folder_id: String,
+    path: String,
+    choice: String,
+}
+
+async fn resolve_conflict(State(app): AppState, Json(b): Json<ResolveBody>) -> ApiResult {
+    app.resolve_conflict(&b.folder_id, &b.path, &b.choice).await?;
+    ok()
+}

@@ -1,0 +1,107 @@
+//! Deux nœuds complets dans le même processus : appairage, partage, synchro et conflits.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use syncfiles::config::ConflictPolicy;
+use syncfiles::{App, Options};
+
+async fn node(home: &Path) -> Arc<App> {
+    App::start(Options { home: home.to_path_buf(), ui_port: 0, sync_port: 0, open_browser: false, mdns: false, ui: false })
+        .await
+        .unwrap()
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("délai dépassé : {what}");
+}
+
+fn read(p: &Path) -> Option<Vec<u8>> {
+    std::fs::read(p).ok()
+}
+
+fn conflict_copies(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".sync-conflict-"))
+        .collect()
+}
+
+async fn set_paused(apps: &[&Arc<App>], folder: &str, paused: bool) {
+    for a in apps {
+        a.update_folder(folder, None, Some(paused), None).unwrap();
+    }
+    // Laisser passer un éventuel scan en cours.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_share_sync_and_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (da, db) = (tmp.path().join("A"), tmp.path().join("B"));
+
+    // --- Appairage --------------------------------------------------------
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("demande d'appairage sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    let pa = &a.snapshot()["pairings"][0];
+    let pb = &b.snapshot()["pairings"][0];
+    assert_eq!(pa["code"], pb["code"], "le code doit être identique des deux côtés");
+    b.respond_pairing(&a.identity.id, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(&b.identity.id) && b.peers.lock().contains_key(&a.identity.id)).await;
+
+    // --- Partage initial ---------------------------------------------------
+    std::fs::create_dir_all(da.join("sub")).unwrap();
+    std::fs::write(da.join("hello.txt"), "bonjour").unwrap();
+    let big: Vec<u8> = (0..1_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(da.join("sub/big.bin"), &big).unwrap();
+    let fid = a.add_folder("Test", da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+    a.share_folder(&fid, &b.identity.id, ConflictPolicy::KeepBoth).unwrap();
+    wait_for("invitation sur B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+    b.accept_invitation(&a.identity.id, &fid, db.to_str().unwrap(), None).await.unwrap();
+    wait_for("fichiers reçus sur B", || read(&db.join("hello.txt")).as_deref() == Some(b"bonjour") && read(&db.join("sub/big.bin")) == Some(big.clone())).await;
+
+    // --- Modification et suppression dans les deux sens ---------------------
+    std::fs::write(db.join("hello.txt"), "salut depuis B").unwrap();
+    wait_for("modif B → A", || read(&da.join("hello.txt")).as_deref() == Some(b"salut depuis B")).await;
+    std::fs::remove_file(da.join("sub/big.bin")).unwrap();
+    wait_for("suppression A → B", || !db.join("sub/big.bin").exists()).await;
+
+    // --- Conflit « Garder les deux » --------------------------------------
+    set_paused(&[&a, &b], &fid, true).await;
+    std::fs::write(da.join("hello.txt"), "version A").unwrap();
+    std::fs::write(db.join("hello.txt"), "version B (plus récente)").unwrap();
+    set_paused(&[&a, &b], &fid, false).await;
+    wait_for("conflit résolu (garder les deux)", || {
+        read(&da.join("hello.txt")) == read(&db.join("hello.txt"))
+            && conflict_copies(&da).len() == 1
+            && conflict_copies(&db).len() == 1
+    })
+    .await;
+    assert_eq!(read(&da.join("hello.txt")).unwrap(), b"version B (plus r\xc3\xa9cente)");
+    let copy = &conflict_copies(&da)[0];
+    assert_eq!(read(&da.join(copy)).unwrap(), b"version A");
+
+    // --- Conflit « Me demander » ------------------------------------------
+    a.share_folder(&fid, &b.identity.id, ConflictPolicy::Ask).unwrap();
+    wait_for("politique propagée", || b.snapshot()["folders"][0]["links"][0]["policy"] == "ask").await;
+    set_paused(&[&a, &b], &fid, true).await;
+    std::fs::write(da.join("hello.txt"), "choix A").unwrap();
+    std::fs::write(db.join("hello.txt"), "choix B").unwrap();
+    set_paused(&[&a, &b], &fid, false).await;
+    wait_for("conflit en attente sur A", || a.snapshot()["conflicts"].as_array().unwrap().len() == 1).await;
+    a.resolve_conflict(&fid, "hello.txt", "local").await.unwrap();
+    wait_for("choix de A appliqué sur B", || read(&db.join("hello.txt")).as_deref() == Some(b"choix A")).await;
+    wait_for("conflit levé sur B", || b.snapshot()["conflicts"].as_array().unwrap().is_empty()).await;
+    assert_eq!(read(&da.join("hello.txt")).as_deref(), Some(&b"choix A"[..]));
+}

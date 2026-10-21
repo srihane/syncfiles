@@ -1,0 +1,651 @@
+"use strict";
+
+// --- Icônes --------------------------------------------------------------------
+const svg = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const I = {
+  folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  dots: svg('<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>'),
+  laptop: svg('<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/>'),
+  link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'),
+  share: svg('<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>'),
+  pause: svg('<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>'),
+  play: svg('<path d="M7 5v14l11-7z"/>'),
+  refresh: svg('<path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8"/><path d="M21 4v5h-5M3 20v-5h5"/>'),
+  open: svg('<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
+  trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>'),
+  edit: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),
+  down: svg('<path d="M12 4v12M6 12l6 6 6-6M5 20h14"/>'),
+  alert: svg('<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17v.5"/>'),
+  check: svg('<path d="m5 12 5 5 9-10"/>'),
+  x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  up: svg('<path d="M15 18l-6-6 6-6"/>'),
+  home: svg('<path d="M3 11 12 4l9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>'),
+  radar: svg('<path d="M5 12a7 7 0 0 1 14 0M8.5 12a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="12" r="1"/><path d="M12 13v7"/>'),
+};
+
+const POLICIES = [
+  ["keep_both", "Garder les deux", "Aucune perte : l'autre version est conservée sous un nom « sync-conflict »."],
+  ["newest", "La plus récente gagne", "La version modifiée en dernier remplace l'autre."],
+  ["prefer_local", "Cette machine gagne", "La version de cette machine est toujours prioritaire."],
+  ["prefer_remote", "L'autre machine gagne", "La version de l'autre machine est toujours prioritaire."],
+  ["ask", "Me demander", "Vous choisissez vous-même à chaque conflit."],
+];
+const policyName = (p) => (POLICIES.find((x) => x[0] === p) || [, p])[1];
+
+// --- Utilitaires ---------------------------------------------------------------
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function bytes(n) {
+  if (!n) return "0 o";
+  const u = ["o", "Ko", "Mo", "Go", "To"];
+  const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  return `${(n / 1024 ** i).toLocaleString("fr-FR", { maximumFractionDigits: i ? 1 : 0 })} ${u[i]}`;
+}
+const plural = (n, word) => `${n.toLocaleString("fr-FR")} ${word}${n > 1 ? "s" : ""}`;
+
+function ago(ts) {
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 45) return "à l'instant";
+  if (s < 3600) return `il y a ${Math.round(s / 60)} min`;
+  if (s < 86400) return `il y a ${Math.round(s / 3600)} h`;
+  return new Date(ts * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
+}
+
+function homeShort(p) {
+  const home = S?.home;
+  return home && p.startsWith(home) ? "~" + p.slice(home.length) : p;
+}
+
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Erreur inattendue");
+  return data;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = msg;
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), isErr ? 5000 : 2600);
+}
+
+async function run(fn, okMsg) {
+  try {
+    await fn();
+    if (okMsg) toast(okMsg);
+    refresh();
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    return false;
+  }
+}
+
+// --- État & rafraîchissement -----------------------------------------------------
+let S = null;
+let lastJson = "";
+let tab = (() => { try { return localStorage.getItem("tab") || "folders"; } catch { return "folders"; } })();
+let openMenu = null;
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/state");
+    const json = await res.text();
+    $("#offline").hidden = true;
+    if (json === lastJson) return;
+    lastJson = json;
+    S = JSON.parse(json);
+    render();
+  } catch {
+    $("#offline").hidden = false;
+  }
+}
+
+let timer = null;
+function scheduleRefresh() {
+  clearTimeout(timer);
+  timer = setTimeout(refresh, 120);
+}
+
+function connectEvents() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("changed", scheduleRefresh);
+  es.onopen = refresh;
+  es.onerror = () => { $("#offline").hidden = false; };
+}
+
+// --- Rendu -------------------------------------------------------------------------
+function render() {
+  renderHeader();
+  renderRequests();
+  renderTabs();
+  if (tab === "folders") renderFolders();
+  else if (tab === "devices") renderDevices();
+  else renderActivity();
+}
+
+function globalStatus() {
+  const fs = S.folders;
+  if (fs.some((f) => f.status.state === "error")) return ["err", "Un problème est survenu"];
+  if (S.conflicts.length) return ["warn", "Conflit à résoudre"];
+  if (fs.some((f) => f.status.state === "syncing")) return ["syncing", "Synchronisation…"];
+  if (!fs.length) return ["", "Prêt"];
+  return ["", "Tout est à jour"];
+}
+
+function renderHeader() {
+  $("#me").innerHTML = `
+    <button class="me-name" data-action="rename" title="Renommer cette machine">${I.laptop.replace("<svg", '<svg width="18" height="18"')} ${esc(S.me.name)}</button>
+    <button class="id-chip" data-action="copy-id" title="Copier l'identifiant de cette machine">${esc(S.me.id)}</button>`;
+  const [cls, text] = globalStatus();
+  const el = $("#global-status");
+  el.className = "pill " + cls;
+  el.innerHTML = `<span class="dot"></span>${text}`;
+}
+
+function renderRequests() {
+  const out = [];
+  for (const p of S.pairings) {
+    if (p.incoming) {
+      out.push(`<div class="request">
+        <div class="r-icon">${I.link}</div>
+        <div class="grow"><div class="r-title">« ${esc(p.name)} » souhaite s'associer à cette machine</div>
+          <div class="r-sub">Vérifiez que le même code s'affiche sur l'autre machine avant d'accepter.</div></div>
+        <span class="code">${esc(p.code)}</span>
+        <div class="actions">
+          <button class="btn" data-action="pair-respond" data-id="${esc(p.device_id)}" data-accept="0">Refuser</button>
+          <button class="btn primary" data-action="pair-respond" data-id="${esc(p.device_id)}" data-accept="1">Accepter</button>
+        </div></div>`);
+    } else {
+      out.push(`<div class="request">
+        <div class="r-icon"><span class="spinner"></span></div>
+        <div class="grow"><div class="r-title">En attente de « ${esc(p.name)} »…</div>
+          <div class="r-sub">Acceptez la demande sur l'autre machine. Le code affiché doit être identique.</div></div>
+        <span class="code">${esc(p.code)}</span></div>`);
+    }
+  }
+  for (const inv of S.invitations) {
+    out.push(`<div class="request">
+      <div class="r-icon">${I.share}</div>
+      <div class="grow"><div class="r-title">« ${esc(inv.device_name)} » partage le dossier « ${esc(inv.label)} » avec vous</div>
+        <div class="r-sub">En cas de conflit : ${esc(policyName(inv.policy))}</div></div>
+      <div class="actions">
+        <button class="btn" data-action="inv-decline" data-device="${esc(inv.device_id)}" data-folder="${esc(inv.folder_id)}">Refuser</button>
+        <button class="btn primary" data-action="inv-accept" data-device="${esc(inv.device_id)}" data-folder="${esc(inv.folder_id)}">Accepter…</button>
+      </div></div>`);
+  }
+  for (const c of S.conflicts) {
+    const side = (x) => (x.deleted ? "supprimé" : `${bytes(x.size)}, ${new Date(x.mtime).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`);
+    const data = `data-folder="${esc(c.folder_id)}" data-path="${esc(c.path)}"`;
+    out.push(`<div class="request warn">
+      <div class="r-icon">${I.alert}</div>
+      <div class="grow"><div class="r-title">Conflit : ${esc(c.path)}</div>
+        <div class="r-sub">${esc(c.folder)} · ici : ${side(c.local)} — sur ${esc(c.peer)} : ${side(c.remote)}</div></div>
+      <div class="actions">
+        <button class="btn" data-action="resolve" data-choice="local" ${data}>Garder la mienne</button>
+        <button class="btn" data-action="resolve" data-choice="remote" ${data}>Garder l'autre</button>
+        <button class="btn primary" data-action="resolve" data-choice="both" ${data}>Garder les deux</button>
+      </div></div>`);
+  }
+  $("#requests").innerHTML = out.join("");
+}
+
+function renderTabs() {
+  const online = S.devices.filter((d) => d.online).length;
+  const near = S.discovered.length;
+  const tabs = [
+    ["folders", "Dossiers", S.folders.length ? `<span class="soft">${S.folders.length}</span>` : ""],
+    ["devices", "Machines", near ? `<span class="badge" title="Machines détectées à proximité">${near}</span>` : (S.devices.length ? `<span class="soft">${online}/${S.devices.length}</span>` : "")],
+    ["activity", "Activité", ""],
+  ];
+  $("#tabs").innerHTML = tabs
+    .map(([id, label, extra]) => `<button class="tab ${tab === id ? "active" : ""}" role="tab" data-action="tab" data-tab="${id}">${label} ${extra}</button>`)
+    .join("");
+}
+
+function folderState(f) {
+  const st = f.status;
+  if (f.paused) return ["muted", "En pause", ""];
+  if (st.state === "error") return ["err", "Erreur", st.error || ""];
+  if (st.state === "syncing") {
+    const pct = st.need_bytes ? Math.min(99, Math.round((st.done_bytes / st.need_bytes) * 100)) : 0;
+    return ["syncing", `Synchronisation… ${pct} %`, `${plural(st.need_files, "fichier")} restant${st.need_files > 1 ? "s" : ""}`, pct];
+  }
+  if (st.state === "scanning" && !st.files) return ["syncing", "Analyse du dossier…", ""];
+  const size = `${plural(st.files, "fichier")} · ${bytes(st.bytes)}`;
+  const conflicts = S.conflicts.filter((c) => c.folder_id === f.id).length;
+  if (conflicts) return ["warn", `${plural(conflicts, "conflit")} à résoudre`, size];
+  if (!f.links.length) return ["muted", "Sur cette machine uniquement", size];
+  const accepted = f.links.filter((l) => l.accepted);
+  if (!accepted.length) return ["warn", "Invitation envoyée", "En attente d'acceptation"];
+  if (!accepted.some((l) => l.online)) return ["warn", "Machines hors ligne", size];
+  return ["ok", "À jour", size];
+}
+
+function renderFolders() {
+  const v = $("#view");
+  if (!S.folders.length) {
+    v.innerHTML = `<div class="card empty">
+      <div class="big-icon">${I.folder}</div>
+      <h2>Synchronisez votre premier dossier</h2>
+      <p>Choisissez un dossier sur cette machine, puis les machines avec lesquelles le garder identique. C'est tout.</p>
+      <button class="btn primary lg" data-action="add-folder">${I.plus} Ajouter un dossier</button>
+    </div>`;
+    return;
+  }
+  const cards = S.folders.map((f) => {
+    const [cls, title, meta, pct] = folderState(f);
+    const links = f.links.map((l) => `<span class="chip" title="${esc(l.accepted ? "En cas de conflit : " + policyName(l.policy) : "Invitation en attente")}">
+        <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${l.accepted ? esc(policyName(l.policy)) : "invitée"}</span></span>`).join("");
+    const menu = openMenu === f.id ? `<div class="menu">
+        <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
+        <button data-action="open" data-id="${f.id}">${I.open} Ouvrir le dossier</button>
+        <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
+        <button data-action="pause" data-id="${f.id}">${f.paused ? I.play + " Reprendre" : I.pause + " Mettre en pause"}</button>
+        <button data-action="rename-folder" data-id="${f.id}">${I.edit} Renommer</button>
+        <hr><button class="danger" data-action="remove-folder" data-id="${f.id}">${I.trash} Arrêter la synchro</button>
+      </div>` : "";
+    return `<article class="card folder">
+      <div class="folder-head">
+        <div class="ficon">${I.folder}</div>
+        <div class="folder-title"><h3>${esc(f.label)}</h3><p class="path" title="${esc(f.path)}">&lrm;${esc(homeShort(f.path))}</p></div>
+        <button class="icon-btn" data-action="menu" data-id="${f.id}" aria-label="Actions">${I.dots}</button>
+      </div>
+      <div><div class="state ${cls}"><span class="dot"></span>${esc(title)} ${meta ? `<span class="meta">· ${esc(meta)}</span>` : ""}</div>
+        ${pct !== undefined ? `<div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>` : ""}</div>
+      <div class="links">${links}<button class="chip add" data-action="share" data-id="${f.id}">${f.links.length ? "+" : "+ Partager"}</button></div>
+      ${menu}
+    </article>`;
+  });
+  v.innerHTML = `
+    <div class="section-head"><div><h2>Dossiers synchronisés</h2><p>Les fichiers sont copiés automatiquement entre vos machines.</p></div>
+      <button class="btn primary" data-action="add-folder">${I.plus} Ajouter un dossier</button></div>
+    <div class="grid">${cards.join("")}</div>`;
+}
+
+function renderDevices() {
+  const mine = S.devices.length
+    ? S.devices.map((d) => `<div class="row">
+        <div class="avatar">${I.laptop}<span class="dot ${d.online ? "on" : ""}"></span></div>
+        <div class="grow"><div class="title">${esc(d.name)}</div>
+          <div class="sub">${d.online ? "En ligne" : "Hors ligne"}${d.address ? " · " + esc(d.address) : ""}</div></div>
+        <button class="btn ghost danger" data-action="remove-device" data-id="${esc(d.id)}">Retirer</button>
+      </div>`).join("")
+    : `<div class="list-empty">Aucune machine associée pour l'instant. Lancez SyncFiles sur une autre machine du même réseau : elle apparaîtra ci-dessous.</div>`;
+
+  const near = S.discovered.length
+    ? S.discovered.map((d) => `<div class="row">
+        <div class="avatar">${I.laptop}</div>
+        <div class="grow"><div class="title">${esc(d.name)}</div><div class="sub">${esc(d.address || "")}</div></div>
+        <button class="btn primary" data-action="pair" data-id="${esc(d.id)}">${I.link} Associer</button>
+      </div>`).join("")
+    : `<div class="list-empty scanning"><span class="spinner"></span>Recherche des machines sur le réseau local…</div>`;
+
+  $("#view").innerHTML = `
+    <div class="section-head"><div><h2>Vos machines</h2><p>Les machines associées peuvent échanger des dossiers avec celle-ci, de façon chiffrée.</p></div>
+      <button class="btn" data-action="pair-ip">${I.plus} Associer par adresse</button></div>
+    <div class="list">${mine}</div>
+    <h3 class="sub">À proximité</h3>
+    <div class="list">${near}</div>`;
+}
+
+function activityIcon(kind) {
+  if (/refus|Erreur/i.test(kind)) return ["err", I.x];
+  if (/Conflit/.test(kind)) return ["warn", I.alert];
+  if (/Supprim|arrêté/.test(kind)) return ["", I.trash];
+  if (/Reçu/.test(kind)) return ["ok", I.down];
+  return ["ok", I.check];
+}
+
+function renderActivity() {
+  const rows = S.activity.length
+    ? S.activity.map((a) => {
+        const [cls, icon] = activityIcon(a.kind);
+        const what = a.path || a.folder || a.device;
+        const ctx = [a.path ? a.folder : "", what !== a.device ? a.device : ""].filter(Boolean).join(" · ");
+        return `<div class="row"><div class="act-icon ${cls}">${icon}</div>
+          <div class="grow"><div class="title">${esc(a.kind)} <span style="font-weight:400">${esc(what)}</span></div>
+          ${ctx ? `<div class="sub">${esc(ctx)}</div>` : ""}</div>
+          <span class="time">${ago(a.time)}</span></div>`;
+      }).join("")
+    : `<div class="list-empty">Rien pour l'instant. Les fichiers reçus et les événements apparaîtront ici.</div>`;
+  $("#view").innerHTML = `<div class="section-head"><div><h2>Activité récente</h2><p>Depuis le démarrage de SyncFiles.</p></div></div><div class="list">${rows}</div>`;
+}
+
+// --- Fenêtres modales ----------------------------------------------------------------
+function modal(html, { onClose } = {}) {
+  const back = document.createElement("div");
+  back.className = "backdrop";
+  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  const close = () => {
+    back.remove();
+    document.removeEventListener("keydown", onKey);
+    onClose && onClose();
+  };
+  const onKey = (e) => {
+    if (e.key === "Escape" && back === $("#modals").lastElementChild) close();
+  };
+  back.addEventListener("mousedown", (e) => { if (e.target === back) close(); });
+  back.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) close(); });
+  document.addEventListener("keydown", onKey);
+  $("#modals").append(back);
+  const first = back.querySelector("input:not([type=radio]):not([type=checkbox])");
+  if (first) setTimeout(() => first.focus(), 30);
+  return { el: back.firstElementChild, close };
+}
+
+const head = (title, sub, steps) => `<div class="modal-head"><div style="flex:1"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ""}
+  ${steps ? `<div class="steps">${steps.map((on) => `<span class="${on ? "on" : ""}"></span>`).join("")}</div>` : ""}</div>
+  <button class="icon-btn" data-close aria-label="Fermer">${I.x}</button></div>`;
+
+function policyOptions(name, current) {
+  return `<div class="options">${POLICIES.map(([id, title, desc]) => `
+    <label class="option ${id === current ? "selected" : ""}">
+      <input type="radio" name="${name}" value="${id}" ${id === current ? "checked" : ""}>
+      <div><div class="o-title">${title}</div><div class="o-desc">${desc}</div></div>
+    </label>`).join("")}</div>`;
+}
+
+function bindOptions(root) {
+  root.querySelectorAll(".option input").forEach((inp) =>
+    inp.addEventListener("change", () => {
+      root.querySelectorAll(`.option input[name="${inp.name}"]`).forEach((o) => o.closest(".option").classList.toggle("selected", o.checked));
+    }));
+}
+
+/** Sélecteur de dossier (côté serveur, puisque le navigateur ne donne pas les chemins). */
+function pickFolder(start) {
+  return new Promise((resolve) => {
+    let current = start || "";
+    const m = modal(`${head("Choisir un dossier")}
+      <div class="modal-body"><div class="picker">
+        <div class="picker-path"><button class="icon-btn" data-up title="Dossier parent">${I.up}</button>
+          <button class="icon-btn" data-home title="Dossier personnel">${I.home}</button><code></code></div>
+        <div class="picker-list"></div></div>
+        <div class="field" style="margin:14px 0 0"><label>Nouveau sous-dossier (optionnel)</label>
+          <input class="input" data-new placeholder="ex. Photos partagées"></div></div>
+      <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-choose>Choisir ce dossier</button></div>`,
+      { onClose: () => resolve(null) });
+    let parent = null;
+    const load = async (p) => {
+      try {
+        const d = await api("GET", "/api/browse?path=" + encodeURIComponent(p || ""));
+        current = d.path; parent = d.parent;
+        $("code", m.el).textContent = "‎" + d.path;
+        $(".picker-list", m.el).innerHTML = d.dirs.length
+          ? d.dirs.map((x) => `<button data-path="${esc(x.path)}">${I.folder}${esc(x.name)}</button>`).join("")
+          : `<div class="list-empty">Aucun sous-dossier</div>`;
+      } catch (e) { toast(e.message, true); }
+    };
+    m.el.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-path]");
+      if (b) load(b.dataset.path);
+      if (e.target.closest("[data-up]") && parent) load(parent);
+      if (e.target.closest("[data-home]")) load("");
+      if (e.target.closest("[data-choose]")) {
+        const sub = $("[data-new]", m.el).value.trim().replace(/\//g, "-");
+        const chosen = sub ? current.replace(/\/$/, "") + "/" + sub : current;
+        m.close(); resolve(chosen);
+      }
+    });
+    load(start);
+  });
+}
+
+function addFolderWizard() {
+  const st = { step: 0, path: "", label: "", selected: new Set(), policy: "keep_both" };
+  const m = modal(`<div data-content></div>`);
+  const steps = () => [0, 1, 2].map((i) => i <= st.step);
+  const draw = () => {
+    let body = "";
+    if (st.step === 0) {
+      body = `${head("Ajouter un dossier", "Quel dossier voulez-vous synchroniser ?", steps())}
+        <div class="modal-body">
+          <div class="field"><label>Emplacement</label>
+            <div class="input-row"><input class="input" data-path placeholder="~/Documents/Projets" value="${esc(st.path)}">
+            <button class="btn" data-browse>Parcourir…</button></div>
+            <span class="hint">Le dossier est créé s'il n'existe pas encore.</span></div>
+          <div class="field"><label>Nom affiché</label><input class="input" data-label placeholder="ex. Projets" value="${esc(st.label)}"></div>
+        </div>
+        <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-next>Continuer</button></div>`;
+    } else if (st.step === 1) {
+      const devs = S.devices.length
+        ? `<div class="options">${S.devices.map((d) => `<label class="option ${st.selected.has(d.id) ? "selected" : ""}">
+            <input type="checkbox" value="${esc(d.id)}" ${st.selected.has(d.id) ? "checked" : ""}>
+            <div><div class="o-title">${esc(d.name)}</div><div class="o-desc">${d.online ? "En ligne" : "Hors ligne — recevra l'invitation à sa prochaine connexion"}</div></div></label>`).join("")}</div>`
+        : `<div class="list-empty" style="padding:0">Aucune machine associée pour l'instant. Vous pourrez partager ce dossier plus tard depuis sa carte.</div>`;
+      body = `${head("Avec quelles machines ?", "Elles recevront une invitation à accepter.", steps())}
+        <div class="modal-body">${devs}</div>
+        <div class="modal-foot"><button class="btn left" data-back>Retour</button>
+          <button class="btn primary" data-next>${S.devices.length ? (st.selected.size ? "Continuer" : "Passer") : "Créer le dossier"}</button></div>`;
+    } else {
+      body = `${head("En cas de conflit ?", "Si un même fichier est modifié sur deux machines en même temps.", steps())}
+        <div class="modal-body">${policyOptions("policy", st.policy)}</div>
+        <div class="modal-foot"><button class="btn left" data-back>Retour</button><button class="btn primary" data-create>Créer le dossier</button></div>`;
+    }
+    $("[data-content]", m.el).innerHTML = body;
+    bindOptions(m.el);
+    m.el.querySelectorAll("input[type=checkbox]").forEach((c) => c.addEventListener("change", () => {
+      c.checked ? st.selected.add(c.value) : st.selected.delete(c.value);
+      c.closest(".option").classList.toggle("selected", c.checked);
+      const next = $("[data-next]", m.el);
+      if (next) next.textContent = st.selected.size ? "Continuer" : "Passer";
+    }));
+    const p = $("[data-path]", m.el);
+    if (p) setTimeout(() => p.focus(), 30);
+  };
+  const save0 = () => {
+    st.path = $("[data-path]", m.el).value.trim();
+    st.label = $("[data-label]", m.el).value.trim();
+  };
+  const create = async () => {
+    const shares = [...st.selected].map((device_id) => ({ device_id, policy: st.policy }));
+    if (await run(() => api("POST", "/api/folders", { label: st.label, path: st.path, shares }), "Dossier ajouté")) m.close();
+  };
+  m.el.addEventListener("input", (e) => {
+    if (e.target.matches("[data-path]") && !$("[data-label]", m.el).dataset.touched) {
+      $("[data-label]", m.el).value = e.target.value.split("/").filter(Boolean).pop() || "";
+    }
+    if (e.target.matches("[data-label]")) e.target.dataset.touched = "1";
+  });
+  m.el.addEventListener("keydown", (e) => { if (e.key === "Enter" && st.step === 0) $("[data-next]", m.el).click(); });
+  m.el.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-browse]")) {
+      save0();
+      const p = await pickFolder(st.path);
+      if (p) {
+        st.path = homeShort(p);
+        if (!st.label) st.label = p.split("/").filter(Boolean).pop() || "";
+        draw();
+      }
+    } else if (e.target.closest("[data-next]")) {
+      if (st.step === 0) {
+        save0();
+        if (!st.path) return toast("Choisissez un emplacement", true);
+        st.step = 1;
+      } else if (st.step === 1) {
+        if (!st.selected.size) return create();
+        st.step = 2;
+      }
+      draw();
+    } else if (e.target.closest("[data-back]")) {
+      if (st.step === 2) st.policy = m.el.querySelector("input[name=policy]:checked").value;
+      st.step--; draw();
+    } else if (e.target.closest("[data-create]")) {
+      st.policy = m.el.querySelector("input[name=policy]:checked").value;
+      create();
+    }
+  });
+  draw();
+}
+
+function shareDialog(folderId) {
+  const f = S.folders.find((x) => x.id === folderId);
+  if (!f) return;
+  const linked = new Map(f.links.map((l) => [l.device_id, l]));
+  const others = S.devices.filter((d) => !linked.has(d.id));
+  const current = f.links.map((l) => `<div class="row" style="padding:10px 0">
+      <div class="avatar">${I.laptop}<span class="dot ${l.online ? "on" : ""}"></span></div>
+      <div class="grow"><div class="title">${esc(l.name)}</div><div class="sub">${l.accepted ? "En cas de conflit : " + esc(policyName(l.policy)) : "Invitation en attente"}</div></div>
+      <button class="btn ghost" data-edit="${esc(l.device_id)}">Règle</button>
+      <button class="btn ghost danger" data-unlink="${esc(l.device_id)}">Retirer</button></div>`).join("");
+  const m = modal(`${head(`Partager « ${esc(f.label)} »`, "Choisissez une machine et ce qui se passe en cas de conflit.")}
+    <div class="modal-body">
+      ${current ? `<div class="field"><label>Déjà partagé avec</label><div>${current}</div></div>` : ""}
+      ${others.length ? `<div class="field"><label>Ajouter une machine</label>
+          <select class="input" data-device>${others.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}${d.online ? "" : " (hors ligne)"}</option>`).join("")}</select></div>
+        <div class="field"><label>En cas de conflit</label>${policyOptions("policy", "keep_both")}</div>`
+      : (S.devices.length ? "" : `<div class="list-empty" style="padding:0">Associez d'abord une machine dans l'onglet « Machines ».</div>`)}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Fermer</button>${others.length ? `<button class="btn primary" data-share>Envoyer l'invitation</button>` : ""}</div>`);
+  bindOptions(m.el);
+  m.el.addEventListener("click", async (e) => {
+    const un = e.target.closest("[data-unlink]");
+    const ed = e.target.closest("[data-edit]");
+    if (un) {
+      if (await run(() => api("POST", `/api/folders/${folderId}/unshare`, { device_id: un.dataset.unlink }), "Partage retiré")) m.close();
+    } else if (ed) {
+      m.close();
+      editPolicy(folderId, linked.get(ed.dataset.edit));
+    } else if (e.target.closest("[data-share]")) {
+      const device_id = $("[data-device]", m.el).value;
+      const policy = m.el.querySelector("input[name=policy]:checked").value;
+      if (await run(() => api("POST", `/api/folders/${folderId}/share`, { device_id, policy }), "Invitation envoyée")) m.close();
+    }
+  });
+}
+
+function editPolicy(folderId, link) {
+  const m = modal(`${head("Règle en cas de conflit", `Avec « ${esc(link.name)} ». L'autre machine est mise à jour automatiquement.`)}
+    <div class="modal-body">${policyOptions("policy", link.policy)}</div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-save>Enregistrer</button></div>`);
+  bindOptions(m.el);
+  $("[data-save]", m.el).addEventListener("click", async () => {
+    const policy = m.el.querySelector("input[name=policy]:checked").value;
+    if (await run(() => api("POST", `/api/folders/${folderId}/share`, { device_id: link.device_id, policy }), "Règle enregistrée")) m.close();
+  });
+}
+
+function acceptInvitation(deviceId, folderId) {
+  const inv = S.invitations.find((i) => i.device_id === deviceId && i.folder_id === folderId);
+  if (!inv) return;
+  const existing = S.folders.find((f) => f.id === folderId);
+  const m = modal(`${head(`Recevoir « ${esc(inv.label)} »`, `Partagé par « ${esc(inv.device_name)} ».`)}
+    <div class="modal-body">
+      ${existing ? `<p>Ce dossier existe déjà ici (${esc(homeShort(existing.path))}) : il sera aussi synchronisé avec cette machine.</p>`
+      : `<div class="field"><label>Où l'enregistrer sur cette machine ?</label>
+          <div class="input-row"><input class="input" data-path value="~/${esc(inv.label)}"><button class="btn" data-browse>Parcourir…</button></div>
+          <span class="hint">Si le dossier contient déjà des fichiers, ils seront fusionnés.</span></div>`}
+      <div class="field"><label>En cas de conflit</label>${policyOptions("policy", inv.policy)}
+        <span class="hint">Proposé par « ${esc(inv.device_name)} » — vous pouvez le changer.</span></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-accept>Accepter</button></div>`);
+  bindOptions(m.el);
+  m.el.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-browse]")) {
+      const p = await pickFolder($("[data-path]", m.el).value);
+      if (p) $("[data-path]", m.el).value = homeShort(p);
+    } else if (e.target.closest("[data-accept]")) {
+      const path = existing ? "" : $("[data-path]", m.el).value.trim();
+      const policy = m.el.querySelector("input[name=policy]:checked").value;
+      if (await run(() => api("POST", "/api/invitations/accept", { device_id: deviceId, folder_id: folderId, path, policy }), "Dossier ajouté")) m.close();
+    }
+  });
+}
+
+function textPrompt(title, sub, label, value, onSave) {
+  const m = modal(`${head(title, sub)}
+    <div class="modal-body"><div class="field" style="margin:0"><label>${label}</label><input class="input" data-value value="${esc(value)}"></div></div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-save>Enregistrer</button></div>`);
+  const save = async () => { if (await onSave($("[data-value]", m.el).value)) m.close(); };
+  $("[data-save]", m.el).addEventListener("click", save);
+  $("[data-value]", m.el).addEventListener("keydown", (e) => e.key === "Enter" && save());
+}
+
+function confirmDialog(title, text, okLabel, onOk) {
+  const m = modal(`${head(title)}<div class="modal-body"><p style="margin:0;color:var(--muted)">${text}</p></div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-ok style="background:var(--err);border-color:var(--err)">${okLabel}</button></div>`);
+  $("[data-ok]", m.el).addEventListener("click", async () => { if (await onOk()) m.close(); });
+}
+
+function pairByAddress() {
+  const m = modal(`${head("Associer par adresse", "Utile si la machine n'apparaît pas automatiquement (réseau différent, VPN…).")}
+    <div class="modal-body">
+      <div class="field"><label>Adresse de l'autre machine</label><input class="input" data-addr placeholder="192.168.1.20">
+        <span class="hint">Elle est affichée dans l'onglet « Machines » de l'autre SyncFiles.</span></div>
+      ${S.me.address ? `<div class="field" style="margin:0"><label>Adresse de cette machine</label><code>${esc(S.me.address)}</code></div>` : ""}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-go>${I.link} Associer</button></div>`);
+  const go = async () => {
+    const address = $("[data-addr]", m.el).value.trim();
+    if (!address) return;
+    const btn = $("[data-go]", m.el);
+    btn.disabled = true;
+    if (await run(() => api("POST", "/api/devices/pair", { address }), "Demande envoyée")) m.close();
+    else btn.disabled = false;
+  };
+  $("[data-go]", m.el).addEventListener("click", go);
+  $("[data-addr]", m.el).addEventListener("keydown", (e) => e.key === "Enter" && go());
+}
+
+// --- Actions -------------------------------------------------------------------------
+const actions = {
+  tab: (d) => { tab = d.tab; openMenu = null; try { localStorage.setItem("tab", tab); } catch {} render(); },
+  menu: (d) => { openMenu = openMenu === d.id ? null : d.id; renderFolders(); },
+  "copy-id": async () => {
+    try { await navigator.clipboard.writeText(S.me.id); toast("Identifiant copié"); } catch { toast(S.me.id); }
+  },
+  rename: () => textPrompt("Nom de cette machine", "C'est le nom que verront vos autres machines.", "Nom", S.me.name,
+    (name) => run(() => api("POST", "/api/me", { name }), "Nom enregistré")),
+  "add-folder": () => addFolderWizard(),
+  share: (d) => shareDialog(d.id),
+  open: (d) => run(() => api("POST", `/api/folders/${d.id}/open`)),
+  rescan: (d) => run(() => api("POST", `/api/folders/${d.id}/rescan`), "Analyse lancée"),
+  pause: (d) => {
+    const f = S.folders.find((x) => x.id === d.id);
+    run(() => api("POST", `/api/folders/${d.id}`, { paused: !f.paused }), f.paused ? "Synchro reprise" : "Synchro en pause");
+  },
+  "rename-folder": (d) => {
+    const f = S.folders.find((x) => x.id === d.id);
+    textPrompt("Renommer le dossier", "Le dossier sur le disque n'est pas renommé.", "Nom affiché", f.label,
+      (label) => run(() => api("POST", `/api/folders/${d.id}`, { label }), "Dossier renommé"));
+  },
+  "remove-folder": (d) => {
+    const f = S.folders.find((x) => x.id === d.id);
+    confirmDialog(`Arrêter la synchro de « ${esc(f.label)} » ?`, "Vos fichiers restent sur cette machine et sur les autres. Seule la synchronisation s'arrête.", "Arrêter",
+      () => run(() => api("DELETE", `/api/folders/${d.id}`), "Synchro arrêtée"));
+  },
+  pair: (d) => run(() => api("POST", "/api/devices/pair", { device_id: d.id }), "Demande envoyée"),
+  "pair-ip": () => pairByAddress(),
+  "pair-respond": (d) => run(() => api("POST", `/api/pairings/${encodeURIComponent(d.id)}`, { accept: d.accept === "1" }), d.accept === "1" ? "Machine associée" : null),
+  "remove-device": (d) => {
+    const dev = S.devices.find((x) => x.id === d.id);
+    confirmDialog(`Retirer « ${esc(dev.name)} » ?`, "Elle ne pourra plus synchroniser avec cette machine. Aucun fichier n'est supprimé.", "Retirer",
+      () => run(() => api("DELETE", `/api/devices/${encodeURIComponent(d.id)}`), "Machine retirée"));
+  },
+  "inv-accept": (d) => acceptInvitation(d.device, d.folder),
+  "inv-decline": (d) => run(() => api("POST", "/api/invitations/decline", { device_id: d.device, folder_id: d.folder })),
+  resolve: (d) => run(() => api("POST", "/api/conflicts/resolve", { folder_id: d.folder, path: d.path, choice: d.choice }), "Conflit résolu"),
+};
+
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (el && !el.closest(".backdrop")) {
+    if (el.dataset.action !== "menu" && openMenu) { openMenu = null; renderFolders(); }
+    actions[el.dataset.action]?.(el.dataset, el);
+    return;
+  }
+  if (openMenu && !e.target.closest(".menu")) { openMenu = null; renderFolders(); }
+});
+
+connectEvents();
+refresh();
+setInterval(() => S && tab === "activity" && renderActivity(), 30000);
