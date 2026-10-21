@@ -102,6 +102,30 @@ button, input, select { font: inherit; color: inherit; }
 .syncing .dot, .dot.pulse { animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 
+.head-actions { display: flex; gap: 2px; }
+#btn-quit:hover { color: var(--err); background: var(--err-soft); }
+
+.switch-row { display: flex; align-items: center; gap: 14px; padding: 14px 0; }
+.switch-row + .switch-row { border-top: 1px solid var(--border); }
+.switch-row .grow { flex: 1; }
+.switch-row .title { font-weight: 600; }
+.switch-row .sub { color: var(--muted); font-size: 13px; }
+.switch { position: relative; width: 44px; height: 26px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.switch span {
+  position: absolute; inset: 0; border-radius: 99px; background: var(--border); cursor: pointer; transition: background .2s;
+}
+.switch span::after {
+  content: ""; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: white; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .2s;
+}
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::after { transform: translateX(18px); }
+.switch input:focus-visible + span { box-shadow: 0 0 0 3px var(--accent-soft); }
+.btn.danger-solid { background: var(--err); border-color: var(--err); color: white; }
+.btn.danger-solid:hover { filter: brightness(1.08); background: var(--err); }
+code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); padding: 2px 6px; border-radius: 6px; }
+
 /* --- Mise en page ---------------------------------------------------------- */
 .container { max-width: 1080px; margin: 0 auto; padding: 24px; }
 
@@ -337,6 +361,7 @@ h3.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
   .topbar-inner { padding: 10px 16px; flex-wrap: wrap; }
   .container { padding: 16px; }
   .id-chip { display: none; }
+  .me { order: 3; width: 100%; margin-left: 0; }
   .grid { grid-template-columns: 1fr; }
   .tabs { display: flex; }
   .tab { flex: 1; justify-content: center; padding: 7px 8px; }

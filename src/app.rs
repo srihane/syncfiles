@@ -393,6 +393,24 @@ impl App {
         self.emit();
     }
 
+    /// Arrête le processus juste après avoir répondu à la requête en cours.
+    pub fn quit(&self) {
+        info!("arrêt demandé");
+        for p in self.peers.lock().values() {
+            p.close.notify_one();
+        }
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::process::exit(0);
+        });
+    }
+
+    pub fn set_autostart(&self, enabled: bool) -> Result<()> {
+        crate::autostart::set(enabled, &self.opts)?;
+        self.emit();
+        Ok(())
+    }
+
     pub fn set_name(&self, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -1289,6 +1307,7 @@ impl App {
         json!({
             "me": { "id": self.identity.id, "name": config.name, "address": my_ip },
             "home": directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()),
+            "autostart": crate::autostart::is_enabled(),
             "folders": folders,
             "devices": devices,
             "discovered": discovered,

@@ -52,6 +52,8 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/me", post(set_name))
+        .route("/api/quit", post(quit))
+        .route("/api/autostart", post(set_autostart))
         .route("/api/browse", get(browse))
         .route("/api/folders", post(add_folder))
         .route("/api/folders/:id", post(update_folder).delete(remove_folder))
@@ -110,6 +112,21 @@ struct NameBody {
 
 async fn set_name(State(app): AppState, Json(b): Json<NameBody>) -> ApiResult {
     app.set_name(&b.name)?;
+    ok()
+}
+
+async fn quit(State(app): AppState) -> ApiResult {
+    app.quit();
+    ok()
+}
+
+#[derive(Deserialize)]
+struct AutostartBody {
+    enabled: bool,
+}
+
+async fn set_autostart(State(app): AppState, Json(b): Json<AutostartBody>) -> ApiResult {
+    app.set_autostart(b.enabled)?;
     ok()
 }
 

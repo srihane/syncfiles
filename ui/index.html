@@ -16,10 +16,19 @@
       </div>
       <div id="me" class="me"></div>
       <div id="global-status" class="pill"></div>
+      <div class="head-actions">
+        <button class="icon-btn" data-action="settings" title="Réglages" aria-label="Réglages" id="btn-settings"></button>
+        <button class="icon-btn" data-action="quit" title="Arrêter SyncFiles" aria-label="Arrêter SyncFiles" id="btn-quit"></button>
+      </div>
     </div>
   </header>
 
   <main class="container">
+    <div id="stopped" class="card empty" hidden>
+      <div class="big-icon"></div>
+      <h2>SyncFiles est arrêté</h2>
+      <p>La synchronisation est suspendue sur cette machine. Pour la relancer, ouvrez SyncFiles ou tapez <code>syncfiles start</code> dans un terminal.</p>
+    </div>
     <div id="offline" class="banner banner-err" hidden>Connexion avec SyncFiles perdue — l'application est-elle toujours lancée ?</div>
     <section id="requests" class="requests"></section>
     <nav class="tabs" role="tablist" id="tabs"></nav>

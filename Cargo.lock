@@ -1799,6 +1799,7 @@ dependencies = [
  "futures",
  "gethostname",
  "glob",
+ "libc",
  "local-ip-address",
  "mdns-sd",
  "mime_guess",
