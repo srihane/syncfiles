@@ -393,7 +393,8 @@ function pickFolder(start) {
       if (e.target.closest("[data-choose]")) {
         const sub = $("[data-new]", m.el).value.trim().replace(/\//g, "-");
         const chosen = sub ? current.replace(/\/$/, "") + "/" + sub : current;
-        m.close(); resolve(chosen);
+        resolve(chosen); // avant close(), qui résout à null comme une annulation
+        m.close();
       }
     });
     load(start);
