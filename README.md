@@ -4,12 +4,36 @@ Un petit exécutable Rust (~5 Mo) qui synchronise des dossiers entre plusieurs m
 
 ## Démarrer
 
+SyncFiles tourne **en arrière-plan** : aucune fenêtre à garder ouverte.
+
+**macOS — application** (aucun Terminal, aucune icône dans le Dock) :
+
 ```bash
-cargo build --release
-./target/release/syncfiles
+./scripts/build-macos-app.sh   # crée dist/SyncFiles.app, à glisser dans Applications
 ```
 
-Le navigateur s'ouvre sur `http://localhost:8484`. Lancez SyncFiles sur une autre machine du même réseau :
+**Ligne de commande** (macOS, Linux, Windows) :
+
+```bash
+cargo build --release
+./target/release/syncfiles            # lance en arrière-plan et ouvre l'interface
+```
+
+| Commande | Rôle |
+|---|---|
+| `syncfiles` ou `syncfiles start` | Lance en arrière-plan ; le terminal peut être fermé |
+| `syncfiles stop` | Arrête SyncFiles |
+| `syncfiles status` | État : dossiers, machines, lancement au démarrage |
+| `syncfiles open` | Ouvre l'interface dans le navigateur |
+| `syncfiles autostart on\|off` | Lancement automatique à l'ouverture de session |
+| `syncfiles run` | Au premier plan, journaux dans le terminal (débogage) |
+
+Les mêmes actions existent dans l'interface : ⚙ **Réglages** (nom, lancement au démarrage) et ⏻ **Arrêter SyncFiles**.
+En arrière-plan, les journaux sont écrits dans `syncfiles.log` du dossier de configuration.
+
+## Premiers pas
+
+L'interface s'ouvre sur `http://localhost:8484`. Lancez SyncFiles sur une autre machine du même réseau :
 
 1. **Machines** → l'autre machine apparaît dans « À proximité » → **Associer**.
 2. Sur l'autre machine, vérifiez que le **code à 6 chiffres** est identique, puis **Accepter**.
@@ -17,6 +41,8 @@ Le navigateur s'ouvre sur `http://localhost:8484`. Lancez SyncFiles sur une autr
 4. L'autre machine reçoit une invitation et choisit où placer le dossier. C'est tout.
 
 ## Options
+
+Valables pour toutes les commandes.
 
 | Option | Défaut | Rôle |
 |---|---|---|

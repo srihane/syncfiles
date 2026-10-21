@@ -174,6 +174,18 @@ fn expand_home(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Nom lisible de l'ordinateur (« MacBook Pro de Samy » plutôt que « macbook-pro-de-samy »).
+fn default_machine_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output() {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !name.is_empty() {
+            return name;
+        }
+    }
+    gethostname::gethostname().to_string_lossy().split('.').next().unwrap_or("Machine").to_string()
+}
+
 fn random_id() -> String {
     use rand::Rng;
     const CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
@@ -211,7 +223,7 @@ impl App {
         let identity = Identity::load_or_create(&opts.home)?;
         let mut config = Config::load(&opts.home)?;
         if config.name.is_empty() {
-            config.name = gethostname::gethostname().to_string_lossy().split('.').next().unwrap_or("Machine").to_string();
+            config.name = default_machine_name();
             config.save(&opts.home)?;
         }
 

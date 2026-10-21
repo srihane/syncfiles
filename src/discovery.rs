@@ -14,17 +14,12 @@ const SERVICE: &str = "_syncfiles._tcp.local.";
 /// (Ré)annonce cette machine sur le réseau, par exemple après un changement de nom.
 pub fn announce(app: &App, mdns: &ServiceDaemon) -> Result<()> {
     let instance: String = app.identity.id.replace('-', "").chars().take(12).collect();
-    let host: String = gethostname::gethostname()
-        .to_string_lossy()
-        .split('.')
-        .next()
-        .unwrap_or("syncfiles")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
-        .collect();
+    // Nom d'hôte propre à SyncFiles : réutiliser celui de la machine entrerait en conflit
+    // avec le système, qui renommerait alors l'ordinateur (« MonMac-2.local »).
+    let host = format!("syncfiles-{}.local.", instance.to_lowercase());
     let name = app.name();
     let props = [("id", app.identity.id.as_str()), ("name", name.as_str())];
-    let info = ServiceInfo::new(SERVICE, &instance, &format!("{host}.local."), "", app.sync_port(), &props[..])?
+    let info = ServiceInfo::new(SERVICE, &instance, &host, "", app.sync_port(), &props[..])?
         .enable_addr_auto();
     mdns.register(info)?;
     Ok(())
