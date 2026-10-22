@@ -26,7 +26,13 @@ cargo build --release
 | `syncfiles status` | État : dossiers, machines, lancement au démarrage |
 | `syncfiles open` | Ouvre l'interface dans le navigateur |
 | `syncfiles autostart on\|off` | Lancement automatique à l'ouverture de session |
+| `syncfiles pause <dossier>` / `resume <dossier>` | Suspend / reprend la synchro d'un dossier |
+| `syncfiles versions <dossier>` | Liste les points de restauration |
+| `syncfiles snapshot <dossier>` | Crée un point de restauration maintenant |
+| `syncfiles rollback <dossier> <n°>` | Rembobine le dossier vers un point (voir ci-dessous) |
 | `syncfiles run` | Au premier plan, journaux dans le terminal (débogage) |
+
+`<dossier>` : le nom affiché, l'identifiant ou le chemin du dossier.
 
 Les mêmes actions existent dans l'interface : ⚙ **Réglages** (nom, lancement au démarrage) et ⏻ **Arrêter SyncFiles**.
 En arrière-plan, les journaux sont écrits dans `syncfiles.log` du dossier de configuration.
@@ -54,6 +60,29 @@ Valables pour toutes les commandes.
 
 Les ports par défaut diffèrent de ceux de Syncthing (8384/22000) pour que les deux puissent tourner ensemble.
 
+## Points de restauration et retour en arrière
+
+Une suppression ou une corruption sur une machine est recopiée sur les autres : c'est le principe de la synchronisation. Pour pouvoir revenir en arrière, **chaque machine garde ses propres points de restauration** :
+
+- un point **automatique par jour** et par dossier (seulement s'il y a eu des changements), conservé **30 jours** ;
+- un point **manuel** quand vous voulez (bouton « Créer un point maintenant » ou `syncfiles snapshot`) ;
+- stockés dans le dossier de configuration (`snapshots/`), **pas** dans le dossier synchronisé : ils ne sont pas eux-mêmes synchronisés ;
+- contenu découpé en blocs dédupliqués : un fichier inchangé ne coûte rien d'un jour à l'autre.
+
+**Rembobiner un dossier** (menu ⋯ → « Versions et restauration », ou en ligne de commande) :
+
+```bash
+syncfiles versions Compta         # liste numérotée, 1 = la plus récente
+syncfiles rollback Compta 3       # aperçu des changements, puis confirmation
+# … vérifiez le dossier …
+syncfiles resume Compta           # envoie la version restaurée aux autres machines
+```
+
+1. La synchro du dossier est **mise en pause** : les autres machines ne sont pas touchées.
+2. Un point **« avant restauration »** est créé : la restauration peut elle-même être annulée.
+3. Le dossier est remis exactement dans l'état choisi (fichiers recréés, remplacés, ou supprimés s'ils n'existaient pas). Tous les fichiers sont relus, ce qui détecte aussi une corruption silencieuse.
+4. À la **reprise**, la version restaurée devient la plus récente et remplace la version abîmée sur les autres machines.
+
 ## Règles en cas de conflit
 
 Choisies à chaque partage (dossier ↔ machine), modifiables ensuite ; l'autre machine est mise à jour automatiquement.
@@ -80,7 +109,8 @@ Fichiers ignorés par défaut : `.DS_Store`, `Thumbs.db`, `desktop.ini`, `~$*`. 
 
 - Les dossiers vides et les liens symboliques ne sont pas synchronisés.
 - Pas de relais Internet : les machines doivent pouvoir se joindre directement (même réseau, VPN, ou port ouvert).
-- Pas d'historique des versions supprimées.
+- Les points de restauration sont quotidiens : une modification faite puis abîmée dans la même journée, avant le point suivant, n'est pas récupérable (créez un point manuel avant une opération risquée).
+- Les points de restauration d'un dossier retiré de la synchro sont conservés (dossier `snapshots/` de la configuration).
 
 ## Développement
 

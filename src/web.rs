@@ -61,6 +61,9 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/folders/:id/unshare", post(unshare))
         .route("/api/folders/:id/rescan", post(rescan))
         .route("/api/folders/:id/open", post(open_folder))
+        .route("/api/folders/:id/versions", get(list_versions).post(create_version))
+        .route("/api/folders/:id/versions/:version/diff", get(version_diff))
+        .route("/api/folders/:id/versions/:version/restore", post(restore_version))
         .route("/api/devices/pair", post(pair))
         .route("/api/devices/:id", delete(remove_device))
         .route("/api/pairings/:id", post(respond_pairing))
@@ -220,6 +223,25 @@ async fn open_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult 
     let path = app.config.lock().folder(&id).map(|f| f.path.clone()).ok_or_else(|| anyhow::anyhow!("Dossier introuvable"))?;
     open::that_detached(path)?;
     ok()
+}
+
+async fn list_versions(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    let store = app.snapshots(&id);
+    let (versions, usage) = tokio::task::spawn_blocking(move || (store.list(), store.disk_usage())).await?;
+    Ok(Json(json!({ "versions": versions, "disk_usage": usage })))
+}
+
+async fn create_version(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    let s = app.create_snapshot(&id, crate::snapshot::MANUAL).await?;
+    Ok(Json(json!({ "version": s })))
+}
+
+async fn version_diff(State(app): AppState, Path((id, version)): Path<(String, String)>) -> ApiResult {
+    Ok(Json(json!(app.snapshot_diff(&id, &version).await?)))
+}
+
+async fn restore_version(State(app): AppState, Path((id, version)): Path<(String, String)>) -> ApiResult {
+    Ok(Json(json!(app.restore_snapshot(&id, &version).await?)))
 }
 
 #[derive(Deserialize)]

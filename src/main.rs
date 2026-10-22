@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use syncfiles::{autostart, App, Options, DEFAULT_SYNC_PORT, DEFAULT_UI_PORT};
@@ -50,6 +50,36 @@ enum Cmd {
         #[arg(value_enum)]
         action: Option<OnOff>,
     },
+    /// Met en pause la synchronisation d'un dossier
+    Pause {
+        /// Nom, identifiant ou chemin du dossier
+        dossier: String,
+    },
+    /// Reprend la synchronisation d'un dossier
+    Resume {
+        /// Nom, identifiant ou chemin du dossier
+        dossier: String,
+    },
+    /// Liste les points de restauration d'un dossier
+    Versions {
+        /// Nom, identifiant ou chemin du dossier
+        dossier: String,
+    },
+    /// Crée maintenant un point de restauration
+    Snapshot {
+        /// Nom, identifiant ou chemin du dossier
+        dossier: String,
+    },
+    /// Rembobine un dossier vers un point de restauration (met sa synchro en pause)
+    Rollback {
+        /// Nom, identifiant ou chemin du dossier
+        dossier: String,
+        /// Numéro affiché par « syncfiles versions » (1 = le plus récent) ou identifiant
+        version: String,
+        /// Ne pas demander de confirmation
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Lance SyncFiles au premier plan (journaux dans le terminal, Ctrl+C pour arrêter)
     Run,
 }
@@ -89,6 +119,11 @@ fn main() {
         Some(Cmd::Status) => status(&cli),
         Some(Cmd::Open) => open(&cli),
         Some(Cmd::Autostart { action }) => set_autostart(&cli, action),
+        Some(Cmd::Pause { ref dossier }) => set_paused(&cli, dossier, true),
+        Some(Cmd::Resume { ref dossier }) => set_paused(&cli, dossier, false),
+        Some(Cmd::Versions { ref dossier }) => versions(&cli, dossier),
+        Some(Cmd::Snapshot { ref dossier }) => snapshot(&cli, dossier),
+        Some(Cmd::Rollback { ref dossier, ref version, yes }) => rollback(&cli, dossier, version, yes),
         Some(Cmd::Run) => run(&cli),
     };
     if let Err(e) = result {
@@ -99,23 +134,66 @@ fn main() {
 
 // --- Dialogue avec l'instance en cours ------------------------------------------
 
-/// Requête HTTP minimale vers l'interface locale ; renvoie le corps de la réponse.
-fn http(ui_port: u16, method: &str, path: &str) -> Option<String> {
+/// Requête HTTP minimale vers l'interface locale ; renvoie (code, corps).
+fn request(ui_port: u16, method: &str, path: &str, body: &str, timeout: Duration) -> Option<(u16, String)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ui_port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    s.set_read_timeout(Some(timeout)).ok()?;
     let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: localhost:{ui_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        "{method} {path} HTTP/1.0\r\nHost: localhost:{ui_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
     );
     s.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).ok()?;
-    resp.split_once("\r\n\r\n").map(|(_, body)| body.to_string())
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).ok()?;
+    let resp = String::from_utf8_lossy(&resp);
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    let code = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((code, body.to_string()))
+}
+
+fn http(ui_port: u16, method: &str, path: &str) -> Option<String> {
+    request(ui_port, method, path, "{}", Duration::from_secs(3)).map(|(_, b)| b)
+}
+
+/// Appel d'API qui doit réussir : renvoie le JSON, ou l'erreur expliquée par SyncFiles.
+fn api(cli: &Cli, method: &str, path: &str, body: Value, timeout: Duration) -> Result<Value> {
+    let (code, text) = request(cli.ui_port, method, path, &body.to_string(), timeout)
+        .ok_or_else(|| anyhow!("SyncFiles n'est pas lancé. Lancez-le avec : syncfiles start"))?;
+    let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if code >= 400 {
+        bail!("{}", json["error"].as_str().unwrap_or("requête refusée"));
+    }
+    Ok(json)
 }
 
 /// L'état de l'instance en cours, ou `None` si SyncFiles n'est pas lancé.
 fn running_state(ui_port: u16) -> Option<Value> {
     http(ui_port, "GET", "/api/state").and_then(|b| serde_json::from_str::<Value>(&b).ok()).filter(|v| v.get("me").is_some())
+}
+
+/// Retrouve un dossier par son nom, son identifiant ou son chemin.
+fn find_folder(cli: &Cli, query: &str) -> Result<Value> {
+    let state = running_state(cli.ui_port).ok_or_else(|| anyhow!("SyncFiles n'est pas lancé. Lancez-le avec : syncfiles start"))?;
+    let folders = state["folders"].as_array().cloned().unwrap_or_default();
+    let as_path = std::fs::canonicalize(query).ok();
+    let found = folders.iter().find(|f| {
+        let path = f["path"].as_str().unwrap_or("");
+        f["id"] == query
+            || f["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(query))
+            || path == query
+            || as_path.as_ref().is_some_and(|p| std::fs::canonicalize(path).ok().as_ref() == Some(p))
+    });
+    match found {
+        Some(f) => Ok(f.clone()),
+        None => {
+            let names: Vec<&str> = folders.iter().filter_map(|f| f["label"].as_str()).collect();
+            if names.is_empty() {
+                bail!("Aucun dossier synchronisé pour l'instant");
+            }
+            bail!("Dossier « {query} » introuvable. Dossiers : {}", names.join(", "))
+        }
+    }
 }
 
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -278,6 +356,114 @@ fn status(cli: &Cli) -> Result<()> {
     if conflicts > 0 {
         println!("\n⚠ {conflicts} conflit(s) à résoudre dans l'interface : syncfiles open");
     }
+    Ok(())
+}
+
+fn set_paused(cli: &Cli, query: &str, paused: bool) -> Result<()> {
+    let f = find_folder(cli, query)?;
+    let id = f["id"].as_str().unwrap_or("");
+    api(cli, "POST", &format!("/api/folders/{id}"), serde_json::json!({ "paused": paused }), Duration::from_secs(5))?;
+    let label = f["label"].as_str().unwrap_or("");
+    if paused {
+        println!("Synchro de « {label} » en pause.");
+    } else {
+        println!("Synchro de « {label} » reprise : les changements sont envoyés aux autres machines.");
+    }
+    Ok(())
+}
+
+fn format_time(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "auto" => "automatique",
+        "manual" => "manuel",
+        "before-restore" => "avant restauration",
+        _ => "",
+    }
+}
+
+fn version_list(cli: &Cli, folder_id: &str) -> Result<(Vec<Value>, u64)> {
+    let v = api(cli, "GET", &format!("/api/folders/{folder_id}/versions"), Value::Null, Duration::from_secs(30))?;
+    Ok((v["versions"].as_array().cloned().unwrap_or_default(), v["disk_usage"].as_u64().unwrap_or(0)))
+}
+
+fn versions(cli: &Cli, query: &str) -> Result<()> {
+    let f = find_folder(cli, query)?;
+    let (list, usage) = version_list(cli, f["id"].as_str().unwrap_or(""))?;
+    println!("Points de restauration de « {} » — {} utilisés, conservés {} jours", f["label"].as_str().unwrap_or(""), human_bytes(usage), f["snapshot_days"]);
+    if list.is_empty() {
+        println!("  aucun pour l'instant (un point est créé automatiquement chaque jour, ou : syncfiles snapshot {query})");
+    }
+    for (i, v) in list.iter().enumerate() {
+        println!(
+            "  {:>2}. {}   {:<19} {:>6} fichiers  {:>9}   ({})",
+            i + 1,
+            format_time(v["time"].as_i64().unwrap_or(0)),
+            kind_label(v["kind"].as_str().unwrap_or("")),
+            v["files"].as_u64().unwrap_or(0),
+            human_bytes(v["bytes"].as_u64().unwrap_or(0)),
+            v["id"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn snapshot(cli: &Cli, query: &str) -> Result<()> {
+    let f = find_folder(cli, query)?;
+    println!("Création du point de restauration…");
+    let r = api(cli, "POST", &format!("/api/folders/{}/versions", f["id"].as_str().unwrap_or("")), Value::Null, Duration::from_secs(3600))?;
+    let v = &r["version"];
+    println!("Point créé : {} ({} fichiers, {})", format_time(v["time"].as_i64().unwrap_or(0)), v["files"], human_bytes(v["bytes"].as_u64().unwrap_or(0)));
+    Ok(())
+}
+
+fn rollback(cli: &Cli, query: &str, version: &str, yes: bool) -> Result<()> {
+    let f = find_folder(cli, query)?;
+    let (fid, label) = (f["id"].as_str().unwrap_or("").to_string(), f["label"].as_str().unwrap_or("").to_string());
+    let (list, _) = version_list(cli, &fid)?;
+    let chosen = match version.parse::<usize>() {
+        Ok(n) if n >= 1 && n <= list.len() => list[n - 1].clone(),
+        _ => list.iter().find(|v| v["id"] == version).cloned().ok_or_else(|| anyhow!("Version « {version} » introuvable : voir syncfiles versions {query}"))?,
+    };
+    let vid = chosen["id"].as_str().unwrap_or("");
+    let diff = api(cli, "GET", &format!("/api/folders/{fid}/versions/{vid}/diff"), Value::Null, Duration::from_secs(600))?;
+    let list_of = |k: &str| diff[k].as_array().cloned().unwrap_or_default();
+    let (restore, replace, delete) = (list_of("restore"), list_of("replace"), list_of("delete"));
+
+    println!("Rembobiner « {label} » au {} :", format_time(chosen["time"].as_i64().unwrap_or(0)));
+    for (title, items) in [("recréés", &restore), ("remplacés", &replace), ("supprimés", &delete)] {
+        println!("  {:>5} fichier(s) {title}", items.len());
+        for p in items.iter().take(8) {
+            println!("          {}", p.as_str().unwrap_or(""));
+        }
+        if items.len() > 8 {
+            println!("          … et {} autre(s)", items.len() - 8);
+        }
+    }
+    if restore.is_empty() && replace.is_empty() && delete.is_empty() {
+        println!("Le dossier est déjà dans cet état : rien à faire.");
+        return Ok(());
+    }
+    println!("La synchro de ce dossier sera mise en pause et un point « avant restauration » sera créé pour pouvoir annuler.");
+    if !yes {
+        print!("Continuer ? [o/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_lowercase().as_str(), "o" | "oui" | "y" | "yes") {
+            println!("Annulé.");
+            return Ok(());
+        }
+    }
+    let r = api(cli, "POST", &format!("/api/folders/{fid}/versions/{vid}/restore"), Value::Null, Duration::from_secs(3600))?;
+    println!("Restauré : {} fichier(s) écrit(s), {} supprimé(s).", r["written"], r["deleted"]);
+    println!("La synchro de « {label} » est en pause : les autres machines n'ont pas changé.");
+    println!("Vérifiez le dossier, puis envoyez cette version aux autres : syncfiles resume \"{label}\"");
     Ok(())
 }
 

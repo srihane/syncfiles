@@ -21,8 +21,9 @@ use tracing::{info, warn};
 
 use crate::config::{Config, ConflictPolicy, DeviceConfig, FolderConfig, FolderLink, FolderMode};
 use crate::identity::Identity;
-use crate::index::{self, fs_path, mtime_ns, tmp_path, valid_rel_path, FileInfo, Index, BLOCK_SIZE};
+use crate::index::{self, fs_path, mtime_ns, remove_empty_parents, tmp_path, valid_rel_path, FileInfo, Index, BLOCK_SIZE};
 use crate::net::{self, Msg, INDEX_CHUNK};
+use crate::snapshot;
 use crate::sync::{conflict_name, decide, Action};
 
 #[derive(Clone, Debug)]
@@ -206,15 +207,6 @@ fn disk_matches(path: &Path, local: Option<&FileInfo>) -> bool {
     }
 }
 
-fn remove_empty_parents(root: &Path, path: &Path) {
-    let mut dir = path.parent();
-    while let Some(d) = dir {
-        if d == root || !d.starts_with(root) || std::fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
-}
 
 impl App {
     pub async fn start(opts: Options) -> Result<Arc<App>> {
@@ -265,6 +257,7 @@ impl App {
         tokio::spawn(net::accept_loop(app.clone(), listener));
         tokio::spawn(app.clone().dial_loop());
         tokio::spawn(app.clone().periodic_rescan());
+        tokio::spawn(app.clone().periodic_snapshots());
         if opts.mdns {
             if let Err(e) = crate::discovery::start(app.clone()) {
                 warn!("découverte réseau indisponible : {e}");
@@ -780,6 +773,100 @@ impl App {
         }
     }
 
+    // --- Points de restauration -----------------------------------------------------
+
+    pub fn snapshots(&self, folder_id: &str) -> snapshot::Store {
+        snapshot::Store::new(&self.opts.home, folder_id)
+    }
+
+    /// Un point automatique par jour et par dossier (s'il y a eu des changements).
+    async fn periodic_snapshots(self: Arc<Self>) {
+        let mut checked: HashMap<String, i64> = HashMap::new();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        loop {
+            let folders = self.config.lock().folders.clone();
+            for cfg in folders.iter().filter(|f| !f.paused) {
+                let last = self.snapshots(&cfg.id).list().first().map_or(0, |s| s.time);
+                let last = last.max(checked.get(&cfg.id).copied().unwrap_or(0));
+                if now() - last < 86_400 {
+                    continue;
+                }
+                checked.insert(cfg.id.clone(), now());
+                match self.create_snapshot(&cfg.id, snapshot::AUTO).await {
+                    Ok(Some(s)) => info!("point de restauration {} pour {} ({} fichiers)", s.id, cfg.label, s.files),
+                    Ok(None) => {}
+                    Err(e) => warn!("point de restauration de {} : {e:#}", cfg.label),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        }
+    }
+
+    /// État actuel du dossier sur le disque. `rehash_all` relit tous les fichiers
+    /// (détecte aussi une corruption qui ne change ni la taille ni la date).
+    async fn current_files(&self, f: &Folder, cfg: &FolderConfig, rehash_all: bool) -> Result<Vec<FileInfo>> {
+        let prev = if rehash_all { Index::default() } else { f.index.lock().clone() };
+        let root = cfg.path.clone();
+        let me = self.identity.short;
+        let base = prev.clone();
+        let changed = tokio::task::spawn_blocking(move || index::scan(&root, &base, me)).await??;
+        let mut files = prev.files;
+        for c in changed {
+            files.insert(c.path.clone(), c);
+        }
+        Ok(files.into_values().filter(|f| !f.deleted).collect())
+    }
+
+    pub async fn create_snapshot(&self, folder_id: &str, kind: &str) -> Result<Option<snapshot::Summary>> {
+        let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let _guard = f.op.lock().await;
+        let files = self.current_files(&f, &cfg, false).await?;
+        let store = self.snapshots(folder_id);
+        let (root, days, kind) = (cfg.path.clone(), cfg.snapshot_days, kind.to_string());
+        let summary = tokio::task::spawn_blocking(move || {
+            let s = store.create(&root, &files, &kind)?;
+            store.prune(days)?;
+            Ok::<_, anyhow::Error>(s)
+        })
+        .await??;
+        self.emit();
+        Ok(summary)
+    }
+
+    pub async fn snapshot_diff(&self, folder_id: &str, version: &str) -> Result<snapshot::Diff> {
+        let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let manifest = self.snapshots(folder_id).load(version)?;
+        let current = self.current_files(&f, &cfg, false).await?;
+        Ok(snapshot::diff(&manifest, &current))
+    }
+
+    /// Rembobine le dossier vers `version` : met la synchro en pause, crée un point
+    /// « avant restauration » pour pouvoir annuler, puis restaure. Les autres machines
+    /// ne reçoivent la version restaurée qu'à la reprise de la synchro.
+    pub async fn restore_snapshot(&self, folder_id: &str, version: &str) -> Result<snapshot::RestoreReport> {
+        let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let store = self.snapshots(folder_id);
+        let manifest = store.load(version)?;
+        let version_time = manifest.summary.time;
+        self.update_folder(folder_id, None, Some(true), None)?;
+        let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let _guard = f.op.lock().await;
+        let current = self.current_files(&f, &cfg, true).await?;
+        let root = cfg.path.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            store.create(&root, &current, snapshot::BEFORE_RESTORE)?;
+            store.restore(&manifest, &root, &current)
+        })
+        .await??;
+        let when = chrono::DateTime::from_timestamp(version_time, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string())
+            .unwrap_or_default();
+        self.log_activity(&cfg.label, &format!("version du {when}"), "Version restaurée", "");
+        Ok(report)
+    }
+
     fn set_status(&self, f: &Folder, update: impl FnOnce(&mut FolderStatus)) {
         update(&mut f.status.lock());
         self.emit();
@@ -1065,7 +1152,7 @@ impl App {
         } else {
             label.trim().to_string()
         };
-        let cfg = FolderConfig { id: random_id(), label, path, mode, paused: false, links: vec![] };
+        let cfg = FolderConfig { id: random_id(), label, path, mode, paused: false, snapshot_days: 30, links: vec![] };
         self.config.lock().folders.push(cfg.clone());
         self.save_config();
         self.start_folder(&cfg);
@@ -1178,7 +1265,7 @@ impl App {
                 bail!("Ce dossier est déjà synchronisé");
             }
             tokio::fs::create_dir_all(&path).await.context("Impossible de créer le dossier")?;
-            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, links: vec![link] };
+            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, snapshot_days: 30, links: vec![link] };
             self.config.lock().folders.push(cfg.clone());
             self.save_config();
             self.start_folder(&cfg);
@@ -1271,8 +1358,11 @@ impl App {
                         })
                     })
                     .collect();
+                let versions = self.snapshots(&f.id).list();
                 json!({
                     "id": f.id, "label": f.label, "path": f.path, "mode": f.mode, "paused": f.paused,
+                    "versions": versions.len(), "last_version": versions.first().map(|v| v.time),
+                    "snapshot_days": f.snapshot_days,
                     "status": status, "links": links,
                 })
             })

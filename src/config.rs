@@ -64,8 +64,15 @@ pub struct FolderConfig {
     pub mode: FolderMode,
     #[serde(default)]
     pub paused: bool,
+    /// Durée de conservation des points de restauration, en jours.
+    #[serde(default = "default_snapshot_days")]
+    pub snapshot_days: u32,
     #[serde(default)]
     pub links: Vec<FolderLink>,
+}
+
+fn default_snapshot_days() -> u32 {
+    30
 }
 
 impl FolderConfig {

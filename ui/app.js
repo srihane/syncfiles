@@ -23,6 +23,7 @@ const I = {
   home: svg('<path d="M3 11 12 4l9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
   power: svg('<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>'),
+  history: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>'),
   radar: svg('<path d="M5 12a7 7 0 0 1 14 0M8.5 12a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="12" r="1"/><path d="M12 13v7"/>'),
 };
 
@@ -151,6 +152,8 @@ function globalStatus() {
   if (fs.some((f) => f.status.state === "error")) return ["err", "Un problème est survenu"];
   if (S.conflicts.length) return ["warn", "Conflit à résoudre"];
   if (fs.some((f) => f.status.state === "syncing")) return ["syncing", "Synchronisation…"];
+  const paused = fs.filter((f) => f.paused).length;
+  if (paused) return ["warn", paused > 1 ? `${paused} dossiers en pause` : "Dossier en pause"];
   if (!fs.length) return ["", "Prêt"];
   return ["", "Tout est à jour"];
 }
@@ -227,7 +230,7 @@ function renderTabs() {
 
 function folderState(f) {
   const st = f.status;
-  if (f.paused) return ["muted", "En pause", ""];
+  if (f.paused) return ["warn", "En pause", "reprenez la synchro depuis le menu ⋯"];
   if (st.state === "error") return ["err", "Erreur", st.error || ""];
   if (st.state === "syncing") {
     const pct = st.need_bytes ? Math.min(99, Math.round((st.done_bytes / st.need_bytes) * 100)) : 0;
@@ -261,6 +264,7 @@ function renderFolders() {
         <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${l.accepted ? esc(policyName(l.policy)) : "invitée"}</span></span>`).join("");
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
+        <button data-action="versions" data-id="${f.id}">${I.history} Versions et restauration</button>
         <button data-action="open" data-id="${f.id}">${I.open} Ouvrir le dossier</button>
         <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
         <button data-action="pause" data-id="${f.id}">${f.paused ? I.play + " Reprendre" : I.pause + " Mettre en pause"}</button>
@@ -273,7 +277,7 @@ function renderFolders() {
         <div class="folder-title"><h3>${esc(f.label)}</h3><p class="path" title="${esc(f.path)}">&lrm;${esc(homeShort(f.path))}</p></div>
         <button class="icon-btn" data-action="menu" data-id="${f.id}" aria-label="Actions">${I.dots}</button>
       </div>
-      <div><div class="state ${cls}"><span class="dot"></span>${esc(title)} ${meta ? `<span class="meta">· ${esc(meta)}</span>` : ""}</div>
+      <div><div class="state ${cls}"><span class="dot"></span><span class="st-title">${esc(title)}</span> ${meta ? `<span class="meta">· ${esc(meta)}</span>` : ""}</div>
         ${pct !== undefined ? `<div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>` : ""}</div>
       <div class="links">${links}<button class="chip add" data-action="share" data-id="${f.id}">${f.links.length ? "+" : "+ Partager"}</button></div>
       ${menu}
@@ -576,6 +580,83 @@ function acceptInvitation(deviceId, folderId) {
   });
 }
 
+const KIND = { auto: "Automatique", manual: "Manuel", "before-restore": "Avant restauration" };
+const longDate = (ts) => new Date(ts * 1000).toLocaleString("fr-FR", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+
+async function versionsDialog(folderId) {
+  const f = S.folders.find((x) => x.id === folderId);
+  if (!f) return;
+  const m = modal(`${head(`Versions de « ${esc(f.label)} »`, `Un point de restauration est créé chaque jour sur cette machine et gardé ${f.snapshot_days} jours.`)}
+    <div class="modal-body" data-body><div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Chargement…</div></div>
+    <div class="modal-foot"><span class="left hint" data-usage></span><button class="btn" data-close>Fermer</button>
+      <button class="btn primary" data-create>${I.plus} Créer un point maintenant</button></div>`);
+  const load = async () => {
+    try {
+      const d = await api("GET", `/api/folders/${folderId}/versions`);
+      $("[data-usage]", m.el).textContent = d.versions.length ? `Espace utilisé : ${bytes(d.disk_usage)}` : "";
+      $("[data-body]", m.el).innerHTML = d.versions.length
+        ? `<div class="versions">${d.versions.map((v, i) => `<div class="row">
+            <div class="act-icon ${v.kind === "before-restore" ? "warn" : "ok"}">${I.history}</div>
+            <div class="grow"><div class="title">${esc(longDate(v.time))}${i === 0 ? ' <span class="tag">la plus récente</span>' : ""}</div>
+              <div class="sub">${KIND[v.kind] || v.kind} · ${plural(v.files, "fichier")} · ${bytes(v.bytes)}</div></div>
+            <button class="btn" data-restore="${esc(v.id)}" data-time="${v.time}">Restaurer…</button></div>`).join("")}</div>`
+        : `<div class="list-empty" style="padding:0">Aucun point pour l'instant. Le premier sera créé automatiquement dans quelques minutes, ou cliquez sur « Créer un point maintenant ».</div>`;
+    } catch (e) { toast(e.message, true); }
+  };
+  m.el.addEventListener("click", async (e) => {
+    const r = e.target.closest("[data-restore]");
+    if (r) { m.close(); restoreDialog(folderId, r.dataset.restore, Number(r.dataset.time)); }
+    if (e.target.closest("[data-create]")) {
+      const b = $("[data-create]", m.el);
+      b.disabled = true;
+      if (await run(() => api("POST", `/api/folders/${folderId}/versions`), "Point de restauration créé")) load();
+      b.disabled = false;
+    }
+  });
+  load();
+}
+
+async function restoreDialog(folderId, versionId, time) {
+  const f = S.folders.find((x) => x.id === folderId);
+  const m = modal(`${head("Restaurer cette version ?", `« ${esc(f.label)} » tel qu'il était ${esc(longDate(time))}.`)}
+    <div class="modal-body" data-body><div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Comparaison avec le dossier actuel…</div></div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn danger-solid" data-go disabled>${I.history} Restaurer</button></div>`);
+  let d;
+  try {
+    d = await api("GET", `/api/folders/${folderId}/versions/${versionId}/diff`);
+  } catch (e) { toast(e.message, true); m.close(); return; }
+  const group = (items, title) => items.length ? `<details class="changes"><summary><b>${items.length}</b> ${title}</summary>
+      <ul>${items.slice(0, 200).map((p) => `<li>${esc(p)}</li>`).join("")}${items.length > 200 ? `<li>… et ${items.length - 200} autres</li>` : ""}</ul></details>` : "";
+  const nothing = !d.restore.length && !d.replace.length && !d.delete.length;
+  $("[data-body]", m.el).innerHTML = nothing
+    ? `<p style="margin:0">Le dossier est déjà exactement dans cet état : rien à restaurer.</p>`
+    : `<div class="field"><label>Ce qui va changer sur cette machine</label>
+        ${group(d.restore, d.restore.length > 1 ? "fichiers recréés" : "fichier recréé")}
+        ${group(d.replace, d.replace.length > 1 ? "fichiers remplacés par l'ancienne version" : "fichier remplacé par l'ancienne version")}
+        ${group(d.delete, d.delete.length > 1 ? "fichiers supprimés (absents de cette version)" : "fichier supprimé (absent de cette version)")}</div>
+      <div class="notice">
+        <b>La synchro de ce dossier sera mise en pause</b> : les autres machines ne sont pas modifiées.
+        Un point « avant restauration » est créé d'abord, pour pouvoir annuler.<br>
+        Quand tout est bon, choisissez <b>Reprendre</b> dans le menu du dossier : cette version sera alors envoyée aux autres machines.
+      </div>`;
+  const go = $("[data-go]", m.el);
+  go.disabled = nothing;
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    go.innerHTML = `<span class="spinner"></span> Restauration…`;
+    try {
+      const r = await api("POST", `/api/folders/${folderId}/versions/${versionId}/restore`);
+      toast(`Version restaurée : ${r.written} fichier(s) écrit(s), ${r.deleted} supprimé(s)`);
+      m.close();
+      refresh();
+    } catch (e) {
+      toast(e.message, true);
+      go.disabled = false;
+      go.innerHTML = `${I.history} Restaurer`;
+    }
+  });
+}
+
 function textPrompt(title, sub, label, value, onSave) {
   const m = modal(`${head(title, sub)}
     <div class="modal-body"><div class="field" style="margin:0"><label>${label}</label><input class="input" data-value value="${esc(value)}"></div></div>
@@ -660,6 +741,7 @@ const actions = {
     const f = S.folders.find((x) => x.id === d.id);
     run(() => api("POST", `/api/folders/${d.id}`, { paused: !f.paused }), f.paused ? "Synchro reprise" : "Synchro en pause");
   },
+  versions: (d) => versionsDialog(d.id),
   "rename-folder": (d) => {
     const f = S.folders.find((x) => x.id === d.id);
     textPrompt("Renommer le dossier", "Le dossier sur le disque n'est pas renommé.", "Nom affiché", f.label,

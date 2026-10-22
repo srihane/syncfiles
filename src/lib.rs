@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod identity;
 pub mod index;
 pub mod net;
+pub mod snapshot;
 pub mod sync;
 pub mod web;
 
