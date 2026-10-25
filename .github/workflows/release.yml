@@ -24,8 +24,9 @@ jobs:
       - name: Préparer le fichier
         shell: bash
         run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           mkdir -p out
-          cp target/release/syncfiles.exe out/SyncFiles-windows-x64.exe
+          cp target/release/syncfiles.exe "out/SyncFiles-$VERSION-windows-x64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -51,8 +52,9 @@ jobs:
         run: BIN=out/syncfiles ./scripts/build-macos-app.sh
       - name: Préparer les fichiers
         run: |
-          ditto -c -k --keepParent dist/SyncFiles.app out/SyncFiles-macos.zip
-          tar -C out -czf out/syncfiles-macos-cli.tar.gz syncfiles
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          ditto -c -k --keepParent dist/SyncFiles.app "out/SyncFiles-$VERSION-macos.zip"
+          tar -C out -czf "out/syncfiles-$VERSION-macos-cli.tar.gz" syncfiles
           rm out/syncfiles
       - uses: actions/upload-artifact@v4
         with:
@@ -69,8 +71,9 @@ jobs:
       - run: cargo build --release --locked
       - name: Préparer le fichier
         run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           mkdir -p out
-          tar -C target/release -czf out/syncfiles-linux-x64.tar.gz syncfiles
+          tar -C target/release -czf "out/syncfiles-$VERSION-linux-x64.tar.gz" syncfiles
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -82,6 +85,9 @@ jobs:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -95,10 +101,10 @@ jobs:
 
             | Système | Fichier |
             |---|---|
-            | **Windows** | `SyncFiles-windows-x64.exe` — double-cliquez, l'interface s'ouvre dans le navigateur |
-            | **macOS** | `SyncFiles-macos.zip` — décompressez et glissez `SyncFiles.app` dans Applications |
-            | macOS (terminal) | `syncfiles-macos-cli.tar.gz` |
-            | **Linux** | `syncfiles-linux-x64.tar.gz` |
+            | **Windows** | `SyncFiles-${{ steps.v.outputs.version }}-windows-x64.exe` — double-cliquez, l'interface s'ouvre dans le navigateur |
+            | **macOS** | `SyncFiles-${{ steps.v.outputs.version }}-macos.zip` — décompressez et glissez `SyncFiles.app` dans Applications |
+            | macOS (terminal) | `syncfiles-${{ steps.v.outputs.version }}-macos-cli.tar.gz` |
+            | **Linux** | `syncfiles-${{ steps.v.outputs.version }}-linux-x64.tar.gz` |
 
             Au premier lancement, Windows SmartScreen ou macOS Gatekeeper peuvent avertir que l'application n'est pas signée :
             Windows → « Informations complémentaires » → « Exécuter quand même » ;

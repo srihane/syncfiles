@@ -1433,6 +1433,7 @@ impl App {
 
         let my_ip = local_ip_address::local_ip().ok().map(|ip| format!("{ip}:{}", self.sync_port()));
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "me": { "id": self.identity.id, "name": config.name, "address": my_ip },
             "home": directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()),
             "autostart": crate::autostart::is_enabled(),

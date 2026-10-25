@@ -139,6 +139,7 @@ function showStopped() {
 
 // --- Rendu -------------------------------------------------------------------------
 function render() {
+  $("#version").textContent = `Version ${S.version}`;
   renderHeader();
   renderRequests();
   renderTabs();
