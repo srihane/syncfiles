@@ -1,6 +1,7 @@
 //! Lancement automatique de SyncFiles à l'ouverture de session.
 //! macOS : LaunchAgent · Windows : clé « Run » du registre · Linux : ~/.config/autostart.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};

@@ -81,6 +81,11 @@ async fn pair_share_sync_and_conflicts() {
     set_paused(&[&a, &b], &fid, true).await;
     std::fs::write(da.join("hello.txt"), "version A").unwrap();
     std::fs::write(db.join("hello.txt"), "version B (plus récente)").unwrap();
+    // Deux écritures si rapprochées peuvent avoir la même date (Linux arrondit à quelques ms) :
+    // on rend B nettement plus récente pour que le résultat ne dépende pas du hasard.
+    let t = filetime::FileTime::from_unix_time(filetime::FileTime::now().unix_seconds(), 0);
+    filetime::set_file_mtime(da.join("hello.txt"), t).unwrap();
+    filetime::set_file_mtime(db.join("hello.txt"), filetime::FileTime::from_unix_time(t.unix_seconds() + 2, 0)).unwrap();
     set_paused(&[&a, &b], &fid, false).await;
     wait_for("conflit résolu (garder les deux)", || {
         read(&da.join("hello.txt")) == read(&db.join("hello.txt"))

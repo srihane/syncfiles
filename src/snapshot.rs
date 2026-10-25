@@ -389,7 +389,7 @@ mod tests {
         let root = tmp.path().join("d");
         fs::create_dir_all(&root).unwrap();
         let store = Store::new(tmp.path(), "f");
-        let mut point = |content: &str, kind: &str, time: i64| {
+        let point = |content: &str, kind: &str, time: i64| {
             fs::write(root.join("a.txt"), content).unwrap();
             let mut s = store.create(&root, &state(&root), kind).unwrap().unwrap();
             s.time = time;
