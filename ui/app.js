@@ -268,6 +268,7 @@ function renderFolders() {
         <button data-action="versions" data-id="${f.id}">${I.history} Historique des versions</button>
         <button data-action="open" data-id="${f.id}">${I.open} Ouvrir le dossier</button>
         <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
+        <button data-action="reset-folder" data-id="${f.id}">${I.refresh} Réinitialiser la synchro</button>
         <button data-action="pause" data-id="${f.id}">${f.paused ? I.play + " Reprendre" : I.pause + " Mettre en pause"}</button>
         <button data-action="rename-folder" data-id="${f.id}">${I.edit} Renommer</button>
         <hr><button class="danger" data-action="remove-folder" data-id="${f.id}">${I.trash} Arrêter la synchro</button>
@@ -746,6 +747,24 @@ function textPrompt(title, sub, label, value, onSave) {
   $("[data-value]", m.el).addEventListener("keydown", (e) => e.key === "Enter" && save());
 }
 
+function resetDialog(folderId) {
+  const f = S.folders.find((x) => x.id === folderId);
+  const m = modal(`${head(`Réinitialiser la synchro de « ${esc(f.label)} » ?`, "Elle repart de zéro, comme pour un nouveau partage.")}
+    <div class="modal-body">
+      <p style="margin:0">À utiliser si le dossier est indiqué « à jour » alors que des fichiers manquent.
+        Cette machine relit tout le dossier puis le compare de nouveau avec les autres.</p>
+      <div class="notice" style="margin-top:12px"><b>Aucun fichier n'est supprimé.</b> Les fichiers manquants sont récupérés, les fichiers identiques ne sont pas retéléchargés.</div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-ok>${I.refresh} Réinitialiser</button></div>`);
+  $("[data-ok]", m.el).addEventListener("click", async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    b.innerHTML = `<span class="spinner"></span> Lecture du dossier…`;
+    if (await run(() => api("POST", `/api/folders/${folderId}/reset`), "Synchro réinitialisée")) m.close();
+    else { b.disabled = false; b.innerHTML = `${I.refresh} Réinitialiser`; }
+  });
+}
+
 function confirmDialog(title, text, okLabel, onOk) {
   const m = modal(`${head(title)}<div class="modal-body"><p style="margin:0;color:var(--muted)">${text}</p></div>
     <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-ok style="background:var(--err);border-color:var(--err)">${okLabel}</button></div>`);
@@ -817,6 +836,7 @@ const actions = {
   share: (d) => shareDialog(d.id),
   open: (d) => run(() => api("POST", `/api/folders/${d.id}/open`)),
   rescan: (d) => run(() => api("POST", `/api/folders/${d.id}/rescan`), "Analyse lancée"),
+  "reset-folder": (d) => resetDialog(d.id),
   pause: (d) => {
     const f = S.folders.find((x) => x.id === d.id);
     run(() => api("POST", `/api/folders/${d.id}`, { paused: !f.paused }), f.paused ? "Synchro reprise" : "Synchro en pause");

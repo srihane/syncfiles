@@ -61,6 +61,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/folders/:id/unshare", post(unshare))
         .route("/api/folders/:id/rescan", post(rescan))
         .route("/api/folders/:id/open", post(open_folder))
+        .route("/api/folders/:id/reset", post(reset_folder))
         .route("/api/folders/:id/versions", get(list_versions).post(create_version))
         .route("/api/folders/:id/versions/:version/diff", get(version_diff))
         .route("/api/folders/:id/versions/:version/restore", post(restore_version))
@@ -223,6 +224,11 @@ async fn rescan(State(app): AppState, Path(id): Path<String>) -> ApiResult {
 async fn open_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult {
     let path = app.config.lock().folder(&id).map(|f| f.path.clone()).ok_or_else(|| anyhow::anyhow!("Dossier introuvable"))?;
     open::that_detached(path)?;
+    ok()
+}
+
+async fn reset_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    app.reset_folder(&id).await?;
     ok()
 }
 

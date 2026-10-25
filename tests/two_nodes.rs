@@ -209,3 +209,49 @@ async fn rollback_on_receiver_repairs_sender() {
     .await;
     assert!(conflict_copies(&da).is_empty() && conflict_copies(&db).is_empty(), "aucune copie de conflit attendue");
 }
+
+/// « Resynchroniser depuis zéro » : le PC (B) a perdu des fichiers sans que la synchro
+/// le voie ; après la remise à zéro il les récupère, sans rien supprimer sur le Mac (A),
+/// et un fichier recréé malgré une ancienne suppression n'est pas effacé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reset_folder_resyncs_without_losing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (da, db) = (tmp.path().join("A"), tmp.path().join("B"));
+
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("demande d'appairage sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    b.respond_pairing(&a.identity.id, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(&b.identity.id) && b.peers.lock().contains_key(&a.identity.id)).await;
+
+    std::fs::create_dir_all(da.join("sub")).unwrap();
+    std::fs::write(da.join("keep.txt"), "garde").unwrap();
+    std::fs::write(da.join("sub/lost.txt"), "perdu sur B").unwrap();
+    std::fs::write(da.join("old.txt"), "ancien").unwrap();
+    let fid = a.add_folder("Projet", da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+    a.share_folder(&fid, &b.identity.id, ConflictPolicy::KeepBoth).unwrap();
+    wait_for("invitation sur B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+    b.accept_invitation(&a.identity.id, &fid, db.to_str().unwrap(), None).await.unwrap();
+    wait_for("copie sur B", || read(&db.join("sub/lost.txt")).is_some() && read(&db.join("old.txt")).is_some()).await;
+
+    // Une ancienne suppression, connue des deux côtés.
+    std::fs::remove_file(da.join("old.txt")).unwrap();
+    wait_for("suppression A → B", || !db.join("old.txt").exists()).await;
+
+    // B dérive sans que la synchro le voie : un fichier disparaît, un autre est recréé.
+    set_paused(&[&b], &fid, true).await;
+    std::fs::remove_file(db.join("sub/lost.txt")).unwrap();
+    std::fs::write(db.join("old.txt"), "recréé sur B").unwrap();
+
+    b.reset_folder(&fid).await.unwrap();
+    assert_eq!(b.snapshot()["folders"][0]["paused"], false);
+
+    wait_for("B récupère le fichier perdu", || read(&db.join("sub/lost.txt")).as_deref() == Some("perdu sur B".as_bytes())).await;
+    wait_for("le fichier recréé arrive sur A", || read(&da.join("old.txt")).as_deref() == Some("recréé sur B".as_bytes())).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(&da.join("sub/lost.txt")).as_deref(), Some("perdu sur B".as_bytes()), "rien n'est supprimé sur A");
+    assert_eq!(read(&db.join("old.txt")).as_deref(), Some("recréé sur B".as_bytes()), "l'ancienne suppression ne l'emporte pas");
+    assert_eq!(read(&db.join("keep.txt")).as_deref(), Some("garde".as_bytes()));
+    assert!(conflict_copies(&da).is_empty() && conflict_copies(&db).is_empty(), "aucune copie de conflit attendue");
+}

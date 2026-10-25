@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::config::{Config, ConflictPolicy, DeviceConfig, FolderConfig, FolderLink, FolderMode};
 use crate::identity::Identity;
-use crate::index::{self, fs_path, mtime_ns, remove_empty_parents, tmp_path, valid_rel_path, FileInfo, Index, BLOCK_SIZE};
+use crate::index::{self, fs_path, mtime_ns, remove_empty_parents, tmp_path, valid_rel_path, FileInfo, Index, Vector, BLOCK_SIZE};
 use crate::net::{self, Msg, INDEX_CHUNK};
 use crate::snapshot;
 use crate::sync::{conflict_name, decide, Action};
@@ -972,6 +972,76 @@ impl App {
         for link in cfg.links.iter().filter(|l| l.accepted) {
             self.schedule_pull(id, &link.device_id);
         }
+    }
+
+    /// Repart de zéro pour ce dossier, comme si le partage était nouveau : oublie l'index
+    /// (y compris les suppressions mémorisées) et ce qu'on savait des autres machines,
+    /// relit tout le dossier, puis se reconnecte pour échanger les listes complètes.
+    /// Rien n'est supprimé : les fichiers identiques fusionnent sans transfert, les
+    /// manquants sont récupérés, et chaque différence passe par la règle de conflit.
+    pub async fn reset_folder(self: &Arc<Self>, id: &str) -> Result<()> {
+        let f = self.folder(id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let cfg = self.folder_cfg(id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        if !cfg.path.is_dir() {
+            bail!("Le dossier {} est introuvable", cfg.path.display());
+        }
+        let guard = f.op.lock().await;
+        if cfg.paused {
+            if let Some(c) = self.config.lock().folder_mut(id) {
+                c.paused = false;
+            }
+            self.save_config();
+        }
+        f.remote.lock().clear();
+        f.conflicts.lock().clear();
+        self.set_status(&f, |s| s.state = "scanning".into());
+
+        let root = cfg.path.clone();
+        let me = self.identity.short;
+        let scanned = tokio::task::spawn_blocking(move || index::scan(&root, &Index::default(), me)).await?;
+        let mut files = match scanned {
+            Ok(files) => files,
+            Err(e) => {
+                self.set_status(&f, |s| {
+                    s.state = "error".into();
+                    s.error = Some(e.to_string());
+                });
+                return Err(e);
+            }
+        };
+        // Une version neuve plus grande que toutes nos anciennes : les vieilles suppressions
+        // gardées par les autres machines ne l'emportent pas, et leurs propres modifications
+        // restent concurrentes (fusion si identiques, règle de conflit sinon).
+        let fresh = Vector(std::iter::once((me, now() as u64)).collect());
+        for e in &mut files {
+            e.version = fresh.clone();
+        }
+        let (n, bytes) = {
+            let mut idx = f.index.lock();
+            *idx = Index { files: files.into_iter().map(|e| (e.path.clone(), e)).collect() };
+            if let Err(e) = idx.save(&self.index_path(id)) {
+                warn!("sauvegarde de l'index : {e}");
+            }
+            idx.stats()
+        };
+        self.set_status(&f, |s| {
+            *s = FolderStatus { state: "idle".into(), files: n, bytes, ..Default::default() };
+        });
+        drop(guard);
+
+        // Reconnexion : chaque côté renvoie alors sa liste complète (voir `on_connected`).
+        for link in cfg.links.iter().filter(|l| l.accepted) {
+            if let Some(p) = self.peer(&link.device_id) {
+                p.close.notify_one();
+            }
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            app.dial_now.notify_one();
+        });
+        self.log_activity(&cfg.label, "", "Synchronisation réinitialisée", "");
+        Ok(())
     }
 
     fn schedule_pull(self: &Arc<Self>, folder_id: &str, peer_id: &str) {

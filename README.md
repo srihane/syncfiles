@@ -71,6 +71,8 @@ Une suppression ou une corruption sur une machine est recopiée sur les autres :
 
 **Récupérer une version sans rien changer** (menu ⋯ → « Historique des versions » → choisir le moment → « En faire une copie dans un nouveau dossier ») : la version choisie est copiée dans un **nouveau dossier**, en dehors du dossier synchronisé. La synchro continue et les autres machines ne reçoivent rien. C'est le bon réflexe si une machine a abîmé des fichiers : on reprend une copie saine depuis n'importe quelle autre.
 
+**Un dossier se dit « à jour » alors que des fichiers manquent ?** Menu ⋯ de la carte du dossier → « Réinitialiser la synchro » : la machine oublie ce qu'elle savait du dossier (y compris les suppressions passées), relit tous les fichiers et redemande la liste complète aux autres, comme pour un partage neuf. Rien n'est supprimé : les fichiers identiques ne sont pas retéléchargés, les manquants sont récupérés, et chaque différence passe par la règle de conflit.
+
 **Rembobiner un dossier** (menu ⋯ → « Historique des versions » → « Remettre le dossier dans cet état », ou en ligne de commande) :
 
 ```bash
