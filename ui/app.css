@@ -371,8 +371,15 @@ h3.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
 }
 
 /* --- Versions --------------------------------------------------------------------- */
-.versions { margin: -6px 0; }
-.versions .row { padding: 12px 0; }
+.timeline { display: flex; flex-direction: column; gap: 4px; }
+.tl-day { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 12px 0 4px; }
+.tl-day:first-child { margin-top: 0; }
+.tl-item { position: relative; display: flex; align-items: baseline; gap: 14px; padding: 9px 12px; border: 1px solid transparent; border-radius: 10px; cursor: pointer; }
+.tl-item:hover { background: var(--surface-2); }
+.tl-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+.tl-item input { position: absolute; opacity: 0; pointer-events: none; }
+.tl-time { font-weight: 600; font-variant-numeric: tabular-nums; min-width: 3.2em; }
+.tl-desc { color: var(--muted); font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag {
   display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600;
   background: var(--accent-soft); color: var(--accent); vertical-align: 1px;

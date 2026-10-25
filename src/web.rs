@@ -64,6 +64,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/folders/:id/versions", get(list_versions).post(create_version))
         .route("/api/folders/:id/versions/:version/diff", get(version_diff))
         .route("/api/folders/:id/versions/:version/restore", post(restore_version))
+        .route("/api/folders/:id/versions/:version/export", post(export_version))
         .route("/api/devices/pair", post(pair))
         .route("/api/devices/:id", delete(remove_device))
         .route("/api/pairings/:id", post(respond_pairing))
@@ -242,6 +243,16 @@ async fn version_diff(State(app): AppState, Path((id, version)): Path<(String, S
 
 async fn restore_version(State(app): AppState, Path((id, version)): Path<(String, String)>) -> ApiResult {
     Ok(Json(json!(app.restore_snapshot(&id, &version).await?)))
+}
+
+#[derive(Deserialize)]
+struct ExportBody {
+    path: String,
+}
+
+async fn export_version(State(app): AppState, Path((id, version)): Path<(String, String)>, Json(b): Json<ExportBody>) -> ApiResult {
+    let (path, report) = app.export_snapshot(&id, &version, &b.path).await?;
+    Ok(Json(json!({ "path": path, "written": report.written })))
 }
 
 #[derive(Deserialize)]

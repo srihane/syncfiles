@@ -62,14 +62,16 @@ Les ports par défaut diffèrent de ceux de Syncthing (8384/22000) pour que les 
 
 ## Points de restauration et retour en arrière
 
-Une suppression ou une corruption sur une machine est recopiée sur les autres : c'est le principe de la synchronisation. Pour pouvoir revenir en arrière, **chaque machine garde ses propres points de restauration** :
+Une suppression ou une corruption sur une machine est recopiée sur les autres : c'est le principe de la synchronisation. Pour pouvoir revenir en arrière, **chaque machine garde ses propres points de restauration**, celle qui envoie comme celles qui reçoivent :
 
-- un point **automatique par jour** et par dossier (seulement s'il y a eu des changements), conservé **30 jours** ;
+- un point **automatique par heure** et par dossier (seulement s'il y a eu des changements) : tous gardés **48 h**, puis **un par jour** pendant **30 jours** ;
 - un point **manuel** quand vous voulez (bouton « Créer un point maintenant » ou `syncfiles snapshot`) ;
 - stockés dans le dossier de configuration (`snapshots/`), **pas** dans le dossier synchronisé : ils ne sont pas eux-mêmes synchronisés ;
-- contenu découpé en blocs dédupliqués : un fichier inchangé ne coûte rien d'un jour à l'autre.
+- contenu découpé en blocs dédupliqués : un fichier inchangé ne coûte rien d'un point à l'autre.
 
-**Rembobiner un dossier** (menu ⋯ → « Versions et restauration », ou en ligne de commande) :
+**Récupérer une version sans rien changer** (menu ⋯ → « Historique des versions » → choisir le moment → « En faire une copie dans un nouveau dossier ») : la version choisie est copiée dans un **nouveau dossier**, en dehors du dossier synchronisé. La synchro continue et les autres machines ne reçoivent rien. C'est le bon réflexe si une machine a abîmé des fichiers : on reprend une copie saine depuis n'importe quelle autre.
+
+**Rembobiner un dossier** (menu ⋯ → « Historique des versions » → « Remettre le dossier dans cet état », ou en ligne de commande) :
 
 ```bash
 syncfiles versions Compta         # liste numérotée, 1 = la plus récente

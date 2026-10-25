@@ -143,3 +143,64 @@ async fn repair_after_one_side_forgets() {
     wait_for("B réassociée", || b.snapshot()["devices"].as_array().unwrap().len() == 1 && b.peers.lock().contains_key(&aid)).await;
     wait_for("invitation renvoyée à B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
 }
+
+/// Le Mac (A) abîme le dossier, le PC (B) reçoit les dégâts puis revient à un point
+/// de restauration : à la reprise, la bonne version doit repartir vers le Mac.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_on_receiver_repairs_sender() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (da, db) = (tmp.path().join("A"), tmp.path().join("B"));
+
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("demande d'appairage sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    b.respond_pairing(&a.identity.id, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(&b.identity.id) && b.peers.lock().contains_key(&a.identity.id)).await;
+
+    std::fs::create_dir_all(da.join("src")).unwrap();
+    std::fs::write(da.join("src/main.c"), "int main() { return 0; }").unwrap();
+    std::fs::write(da.join("notes.txt"), "à garder").unwrap();
+    let fid = a.add_folder("Projet", da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+    a.share_folder(&fid, &b.identity.id, ConflictPolicy::KeepBoth).unwrap();
+    wait_for("invitation sur B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+    b.accept_invitation(&a.identity.id, &fid, db.to_str().unwrap(), None).await.unwrap();
+    wait_for("copie sur B", || read(&db.join("notes.txt")).as_deref() == Some("à garder".as_bytes())).await;
+
+    // Point de restauration sur le PC, quand tout va bien.
+    let good = b.create_snapshot(&fid, "manual").await.unwrap().expect("point créé");
+
+    // Le Mac corrompt un fichier et en supprime un autre ; le PC suit.
+    std::fs::write(da.join("src/main.c"), "\0\0\0 corrompu").unwrap();
+    std::fs::remove_file(da.join("notes.txt")).unwrap();
+    wait_for("dégâts reçus sur B", || {
+        read(&db.join("src/main.c")).as_deref() == Some(&b"\0\0\0 corrompu"[..]) && !db.join("notes.txt").exists()
+    })
+    .await;
+
+    // Récupérer la bonne version ailleurs sur le PC : le dossier synchronisé et le Mac ne bougent pas.
+    assert!(b.export_snapshot(&fid, &good.id, db.join("dedans").to_str().unwrap()).await.is_err(), "refus dans le dossier synchronisé");
+    let out = tmp.path().join("récupéré");
+    let (_, report) = b.export_snapshot(&fid, &good.id, out.to_str().unwrap()).await.unwrap();
+    assert_eq!(report.written, 2);
+    assert_eq!(read(&out.join("src/main.c")).as_deref(), Some(&b"int main() { return 0; }"[..]));
+    assert_eq!(read(&out.join("notes.txt")).as_deref(), Some("à garder".as_bytes()));
+    assert!(b.export_snapshot(&fid, &good.id, out.to_str().unwrap()).await.is_err(), "refus si le dossier n'est pas vide");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(&da.join("src/main.c")).as_deref(), Some(&b"\0\0\0 corrompu"[..]), "le Mac n'est pas touché");
+    assert!(!da.join("notes.txt").exists());
+    assert_eq!(b.snapshot()["folders"][0]["paused"], false, "la synchro du PC continue");
+
+    // Retour en arrière sur place, puis reprise de la synchro : là, la version repart vers le Mac.
+    b.restore_snapshot(&fid, &good.id).await.unwrap();
+    assert_eq!(read(&db.join("src/main.c")).as_deref(), Some(&b"int main() { return 0; }"[..]));
+    assert_eq!(read(&db.join("notes.txt")).as_deref(), Some("à garder".as_bytes()));
+    b.update_folder(&fid, None, Some(false), None).unwrap();
+
+    wait_for("bonne version revenue sur le Mac", || {
+        read(&da.join("src/main.c")).as_deref() == Some(&b"int main() { return 0; }"[..])
+            && read(&da.join("notes.txt")).as_deref() == Some("à garder".as_bytes())
+    })
+    .await;
+    assert!(conflict_copies(&da).is_empty() && conflict_copies(&db).is_empty(), "aucune copie de conflit attendue");
+}

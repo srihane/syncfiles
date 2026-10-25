@@ -265,7 +265,7 @@ function renderFolders() {
         <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${l.accepted ? esc(policyName(l.policy)) : "invitée"}</span></span>`).join("");
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
-        <button data-action="versions" data-id="${f.id}">${I.history} Versions et restauration</button>
+        <button data-action="versions" data-id="${f.id}">${I.history} Historique des versions</button>
         <button data-action="open" data-id="${f.id}">${I.open} Ouvrir le dossier</button>
         <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
         <button data-action="pause" data-id="${f.id}">${f.paused ? I.play + " Reprendre" : I.pause + " Mettre en pause"}</button>
@@ -582,81 +582,159 @@ function acceptInvitation(deviceId, folderId) {
   });
 }
 
-const KIND = { auto: "Automatique", manual: "Manuel", "before-restore": "Avant restauration" };
+const KIND = { manual: "Créée à la main", "before-restore": "Juste avant une remise en état" };
 const longDate = (ts) => new Date(ts * 1000).toLocaleString("fr-FR", { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+const hourOf = (ts) => new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+function dayLabel(ts) {
+  const d = new Date(ts * 1000), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 86_400_000);
+  if (days === 0) return "Aujourd'hui";
+  if (days === 1) return "Hier";
+  const s = d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+  return s[0].toUpperCase() + s.slice(1);
+}
 
+/** Historique d'un dossier : 1) choisir un moment, 2) le copier ailleurs ou y remettre le dossier. */
 async function versionsDialog(folderId) {
   const f = S.folders.find((x) => x.id === folderId);
   if (!f) return;
-  const m = modal(`${head(`Versions de « ${esc(f.label)} »`, `Un point de restauration est créé chaque jour sur cette machine et gardé ${f.snapshot_days} jours.`)}
-    <div class="modal-body" data-body><div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Chargement…</div></div>
-    <div class="modal-foot"><span class="left hint" data-usage></span><button class="btn" data-close>Fermer</button>
-      <button class="btn primary" data-create>${I.plus} Créer un point maintenant</button></div>`);
+  const st = { versions: null, usage: 0, pick: null, action: "copy", diff: null };
+  const m = modal(`<div data-step style="display: contents"></div>`);
+  const p2 = (n) => String(n).padStart(2, "0");
+  const sep = f.path.includes("\\") ? "\\" : "/";
+  const copyName = (v) => {
+    const d = new Date(v.time * 1000);
+    return `${f.label} (version du ${p2(d.getDate())}-${p2(d.getMonth() + 1)} ${p2(d.getHours())}h${p2(d.getMinutes())})`;
+  };
+  const parentOf = (p) => p.replace(/[\\/][^\\/]*$/, "") || "~";
+
+  const drawList = () => {
+    let list;
+    if (!st.versions) list = `<div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Chargement…</div>`;
+    else if (!st.versions.length) list = `<div class="list-empty" style="padding:0">Aucune version pour l'instant. La première sera enregistrée automatiquement dans quelques minutes, ou cliquez sur « Enregistrer maintenant ».</div>`;
+    else {
+      let day = null;
+      list = `<div class="timeline">${st.versions.map((v) => {
+        const label = dayLabel(v.time);
+        const header = label !== day ? `<div class="tl-day">${esc(label)}</div>` : "";
+        day = label;
+        return `${header}<label class="tl-item ${st.pick === v.id ? "selected" : ""}">
+          <input type="radio" name="version" value="${esc(v.id)}" ${st.pick === v.id ? "checked" : ""}>
+          <span class="tl-time">${hourOf(v.time)}</span>
+          <span class="tl-desc">${plural(v.files, "fichier")} · ${bytes(v.bytes)}${KIND[v.kind] ? ` · ${KIND[v.kind]}` : ""}</span>
+        </label>`;
+      }).join("")}</div>`;
+    }
+    $("[data-step]", m.el).innerHTML = `${head(`Historique de « ${esc(f.label)} »`, "Choisissez le moment auquel vous voulez revenir.", [true, false])}
+      <div class="modal-body">
+        <p class="hint" style="margin:0 0 14px">Cette machine enregistre une version du dossier <b>chaque heure</b> s'il a changé (gardées 48 h), puis <b>une par jour</b> pendant ${f.snapshot_days} jours. Ces versions restent sur cette machine et ne sont pas synchronisées.</p>
+        ${list}
+      </div>
+      <div class="modal-foot"><span class="left hint">${st.versions?.length ? `Espace utilisé : ${bytes(st.usage)}` : ""}</span>
+        <button class="btn" data-create>${I.plus} Enregistrer maintenant</button>
+        <button class="btn primary" data-next ${st.pick ? "" : "disabled"}>Continuer</button></div>`;
+  };
+
+  const drawAction = () => {
+    const v = st.versions.find((x) => x.id === st.pick);
+    const copy = st.action === "copy";
+    let detail;
+    if (copy) {
+      detail = `<div class="field" style="margin:14px 0 0"><label>Nouveau dossier</label>
+          <div class="input-row"><input class="input" data-path value="${esc(st.path)}"><button class="btn" data-browse>Parcourir…</button></div></div>`;
+    } else if (!st.diff) {
+      detail = `<div class="list-empty scanning" style="padding:14px 0 0"><span class="spinner"></span>Comparaison avec le dossier actuel…</div>`;
+    } else {
+      const d = st.diff;
+      const group = (items, one, many) => items.length ? `<details class="changes"><summary><b>${items.length}</b> ${items.length > 1 ? many : one}</summary>
+        <ul>${items.slice(0, 200).map((p) => `<li>${esc(p)}</li>`).join("")}${items.length > 200 ? `<li>… et ${items.length - 200} autres</li>` : ""}</ul></details>` : "";
+      detail = !d.restore.length && !d.replace.length && !d.delete.length
+        ? `<p class="hint" style="margin:14px 0 0">Le dossier est déjà exactement dans cet état : rien à changer.</p>`
+        : `<div style="margin-top:14px">
+            ${group(d.restore, "fichier sera recréé", "fichiers seront recréés")}
+            ${group(d.replace, "fichier reviendra à son ancien contenu", "fichiers reviendront à leur ancien contenu")}
+            ${group(d.delete, "fichier sera supprimé (il n'existait pas encore)", "fichiers seront supprimés (ils n'existaient pas encore)")}
+            <div class="notice">Avant de toucher au dossier, sa version actuelle est enregistrée : vous pourrez annuler.<br>
+              <b>La synchro de ce dossier est mise en pause.</b> Si vous la reprenez ensuite, cet état sera envoyé à toutes les autres machines.</div></div>`;
+    }
+    const nothing = !copy && st.diff && !st.diff.restore.length && !st.diff.replace.length && !st.diff.delete.length;
+    $("[data-step]", m.el).innerHTML = `${head("Que voulez-vous faire ?", `Version du ${esc(longDate(v.time))}.`, [true, true])}
+      <div class="modal-body">
+        <div class="options">
+          <label class="option ${copy ? "selected" : ""}"><input type="radio" name="action" value="copy" ${copy ? "checked" : ""}>
+            <div><div class="o-title">En faire une copie dans un nouveau dossier <span class="tag">conseillé</span></div>
+              <div class="o-desc">Pour reprendre des fichiers. Le dossier synchronisé ne change pas et rien n'est envoyé aux autres machines.</div></div></label>
+          <label class="option ${copy ? "" : "selected"}"><input type="radio" name="action" value="restore" ${copy ? "" : "checked"}>
+            <div><div class="o-title">Remettre le dossier dans cet état</div>
+              <div class="o-desc">Remplace le contenu actuel du dossier sur cette machine.</div></div></label>
+        </div>
+        ${detail}
+      </div>
+      <div class="modal-foot"><button class="btn left" data-back>Retour</button>
+        <button class="btn ${copy ? "primary" : "danger-solid"}" data-go ${nothing || (!copy && !st.diff) ? "disabled" : ""}>${copy ? "Créer la copie" : "Remettre dans cet état"}</button></div>`;
+  };
+
   const load = async () => {
     try {
       const d = await api("GET", `/api/folders/${folderId}/versions`);
-      $("[data-usage]", m.el).textContent = d.versions.length ? `Espace utilisé : ${bytes(d.disk_usage)}` : "";
-      $("[data-body]", m.el).innerHTML = d.versions.length
-        ? `<div class="versions">${d.versions.map((v, i) => `<div class="row">
-            <div class="act-icon ${v.kind === "before-restore" ? "warn" : "ok"}">${I.history}</div>
-            <div class="grow"><div class="title">${esc(longDate(v.time))}${i === 0 ? ' <span class="tag">la plus récente</span>' : ""}</div>
-              <div class="sub">${KIND[v.kind] || v.kind} · ${plural(v.files, "fichier")} · ${bytes(v.bytes)}</div></div>
-            <button class="btn" data-restore="${esc(v.id)}" data-time="${v.time}">Restaurer…</button></div>`).join("")}</div>`
-        : `<div class="list-empty" style="padding:0">Aucun point pour l'instant. Le premier sera créé automatiquement dans quelques minutes, ou cliquez sur « Créer un point maintenant ».</div>`;
-    } catch (e) { toast(e.message, true); }
+      st.versions = d.versions;
+      st.usage = d.disk_usage;
+    } catch (e) { toast(e.message, true); st.versions = []; }
+    drawList();
   };
-  m.el.addEventListener("click", async (e) => {
-    const r = e.target.closest("[data-restore]");
-    if (r) { m.close(); restoreDialog(folderId, r.dataset.restore, Number(r.dataset.time)); }
-    if (e.target.closest("[data-create]")) {
-      const b = $("[data-create]", m.el);
-      b.disabled = true;
-      if (await run(() => api("POST", `/api/folders/${folderId}/versions`), "Point de restauration créé")) load();
-      b.disabled = false;
-    }
-  });
-  load();
-}
-
-async function restoreDialog(folderId, versionId, time) {
-  const f = S.folders.find((x) => x.id === folderId);
-  const m = modal(`${head("Restaurer cette version ?", `« ${esc(f.label)} » tel qu'il était ${esc(longDate(time))}.`)}
-    <div class="modal-body" data-body><div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Comparaison avec le dossier actuel…</div></div>
-    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn danger-solid" data-go disabled>${I.history} Restaurer</button></div>`);
-  let d;
-  try {
-    d = await api("GET", `/api/folders/${folderId}/versions/${versionId}/diff`);
-  } catch (e) { toast(e.message, true); m.close(); return; }
-  const group = (items, title) => items.length ? `<details class="changes"><summary><b>${items.length}</b> ${title}</summary>
-      <ul>${items.slice(0, 200).map((p) => `<li>${esc(p)}</li>`).join("")}${items.length > 200 ? `<li>… et ${items.length - 200} autres</li>` : ""}</ul></details>` : "";
-  const nothing = !d.restore.length && !d.replace.length && !d.delete.length;
-  $("[data-body]", m.el).innerHTML = nothing
-    ? `<p style="margin:0">Le dossier est déjà exactement dans cet état : rien à restaurer.</p>`
-    : `<div class="field"><label>Ce qui va changer sur cette machine</label>
-        ${group(d.restore, d.restore.length > 1 ? "fichiers recréés" : "fichier recréé")}
-        ${group(d.replace, d.replace.length > 1 ? "fichiers remplacés par l'ancienne version" : "fichier remplacé par l'ancienne version")}
-        ${group(d.delete, d.delete.length > 1 ? "fichiers supprimés (absents de cette version)" : "fichier supprimé (absent de cette version)")}</div>
-      <div class="notice">
-        <b>La synchro de ce dossier sera mise en pause</b> : les autres machines ne sont pas modifiées.
-        Un point « avant restauration » est créé d'abord, pour pouvoir annuler.<br>
-        Quand tout est bon, choisissez <b>Reprendre</b> dans le menu du dossier : cette version sera alors envoyée aux autres machines.
-      </div>`;
-  const go = $("[data-go]", m.el);
-  go.disabled = nothing;
-  go.addEventListener("click", async () => {
-    go.disabled = true;
-    go.innerHTML = `<span class="spinner"></span> Restauration…`;
+  const loadDiff = async () => {
     try {
-      const r = await api("POST", `/api/folders/${folderId}/versions/${versionId}/restore`);
-      toast(`Version restaurée : ${r.written} fichier(s) écrit(s), ${r.deleted} supprimé(s)`);
-      m.close();
-      refresh();
-    } catch (e) {
-      toast(e.message, true);
-      go.disabled = false;
-      go.innerHTML = `${I.history} Restaurer`;
+      st.diff = await api("GET", `/api/folders/${folderId}/versions/${st.pick}/diff`);
+    } catch (e) { toast(e.message, true); st.action = "copy"; }
+    if (st.step === 1) drawAction();
+  };
+
+  m.el.addEventListener("change", (e) => {
+    if (e.target.name === "version") { st.pick = e.target.value; drawList(); }
+    if (e.target.name === "action") {
+      st.action = e.target.value;
+      drawAction();
+      if (st.action === "restore" && !st.diff) loadDiff();
     }
   });
+  m.el.addEventListener("input", (e) => { if (e.target.matches("[data-path]")) st.path = e.target.value; });
+  m.el.addEventListener("click", async (e) => {
+    const go = e.target.closest("[data-go]");
+    if (e.target.closest("[data-create]")) {
+      e.target.closest("[data-create]").disabled = true;
+      if (await run(() => api("POST", `/api/folders/${folderId}/versions`), "Version enregistrée")) await load();
+      else drawList();
+    } else if (e.target.closest("[data-next]")) {
+      const v = st.versions.find((x) => x.id === st.pick);
+      st.step = 1; st.action = "copy"; st.diff = null;
+      st.path = parentOf(homeShort(f.path)) + sep + copyName(v);
+      drawAction();
+    } else if (e.target.closest("[data-back]")) {
+      st.step = 0; drawList();
+    } else if (e.target.closest("[data-browse]")) {
+      const p = await pickFolder(parentOf(st.path));
+      if (p) { st.path = homeShort(p) + sep + copyName(st.versions.find((x) => x.id === st.pick)); drawAction(); }
+    } else if (go) {
+      go.disabled = true;
+      go.innerHTML = `<span class="spinner"></span> ${st.action === "copy" ? "Copie…" : "Remise en état…"}`;
+      try {
+        if (st.action === "copy") {
+          const r = await api("POST", `/api/folders/${folderId}/versions/${st.pick}/export`, { path: st.path.trim() });
+          toast(`Copie créée : ${plural(r.written, "fichier")} dans ${homeShort(r.path)}`);
+        } else {
+          const r = await api("POST", `/api/folders/${folderId}/versions/${st.pick}/restore`);
+          toast(`Dossier remis en état : ${plural(r.written, "fichier")} écrit(s), ${r.deleted} supprimé(s). Synchro en pause.`);
+          refresh();
+        }
+        m.close();
+      } catch (err) {
+        toast(err.message, true);
+        drawAction();
+      }
+    }
+  });
+  drawList();
+  load();
 }
 
 function textPrompt(title, sub, label, value, onSave) {

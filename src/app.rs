@@ -804,7 +804,8 @@ impl App {
         snapshot::Store::new(&self.opts.home, folder_id)
     }
 
-    /// Un point automatique par jour et par dossier (s'il y a eu des changements).
+    /// Un point automatique par heure et par dossier (s'il y a eu des changements),
+    /// sur chaque machine qui en a une copie : on peut revenir en arrière n'importe où.
     async fn periodic_snapshots(self: Arc<Self>) {
         let mut checked: HashMap<String, i64> = HashMap::new();
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -813,7 +814,7 @@ impl App {
             for cfg in folders.iter().filter(|f| !f.paused) {
                 let last = self.snapshots(&cfg.id).list().first().map_or(0, |s| s.time);
                 let last = last.max(checked.get(&cfg.id).copied().unwrap_or(0));
-                if now() - last < 86_400 {
+                if now() - last < 3600 {
                     continue;
                 }
                 checked.insert(cfg.id.clone(), now());
@@ -823,7 +824,7 @@ impl App {
                     Err(e) => warn!("point de restauration de {} : {e:#}", cfg.label),
                 }
             }
-            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
         }
     }
 
@@ -890,6 +891,33 @@ impl App {
             .unwrap_or_default();
         self.log_activity(&cfg.label, &format!("version du {when}"), "Version restaurée", "");
         Ok(report)
+    }
+
+    /// Copie la version `version` dans un nouveau dossier `dest`, sans toucher au dossier
+    /// synchronisé : rien n'est envoyé aux autres machines.
+    pub async fn export_snapshot(&self, folder_id: &str, version: &str, dest: &str) -> Result<(PathBuf, snapshot::RestoreReport)> {
+        let dest = expand_home(dest);
+        if !dest.is_absolute() {
+            bail!("Choisissez un chemin complet");
+        }
+        // Un dossier synchronisé (ou un de ses sous-dossiers) renverrait la copie aux autres machines.
+        if let Some(f) = self.config.lock().folders.iter().find(|f| dest.starts_with(&f.path) || f.path.starts_with(&dest)) {
+            bail!("Choisissez un emplacement en dehors du dossier synchronisé « {} »", f.label);
+        }
+        if dest.exists() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(true) {
+            bail!("Ce dossier existe déjà et n'est pas vide : choisissez un nouveau nom");
+        }
+        let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let store = self.snapshots(folder_id);
+        let manifest = store.load(version)?;
+        let root = dest.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&root).context("Impossible de créer le dossier")?;
+            store.restore(&manifest, &root, &[])
+        })
+        .await??;
+        self.log_activity(&cfg.label, &dest.to_string_lossy(), "Version récupérée", "");
+        Ok((dest, report))
     }
 
     fn set_status(&self, f: &Folder, update: impl FnOnce(&mut FolderStatus)) {

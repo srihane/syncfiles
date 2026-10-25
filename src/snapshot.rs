@@ -21,6 +21,9 @@ pub const AUTO: &str = "auto";
 pub const MANUAL: &str = "manual";
 pub const BEFORE_RESTORE: &str = "before-restore";
 
+/// Durée pendant laquelle tous les points automatiques (horaires) sont gardés.
+pub const HOURLY_HOURS: i64 = 48;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Summary {
     pub id: String,
@@ -180,9 +183,13 @@ impl Store {
         }
 
         let now = chrono::Local::now();
-        let mut id = now.format("%Y%m%d-%H%M%S").to_string();
-        if self.manifests().join(format!("{id}.bin")).exists() {
-            id.push_str("-2");
+        let base = now.format("%Y%m%d-%H%M%S").to_string();
+        let mut id = base.clone();
+        for n in 2.. {
+            if !self.manifests().join(format!("{id}.bin")).exists() {
+                break;
+            }
+            id = format!("{base}-{n}");
         }
         let summary = Summary {
             id: id.clone(),
@@ -197,14 +204,28 @@ impl Store {
         Ok(Some(summary))
     }
 
-    /// Supprime les points plus vieux que `keep_days` (en gardant toujours le plus récent),
-    /// puis les blocs que plus aucun point n'utilise.
+    /// Fait le ménage : les points automatiques sont tous gardés pendant `HOURLY_HOURS`,
+    /// puis un seul par jour (le dernier) ; au-delà de `keep_days`, plus rien
+    /// (sauf le plus récent). Supprime ensuite les blocs que plus aucun point n'utilise.
     pub fn prune(&self, keep_days: u32) -> Result<()> {
-        let list = self.list();
-        let limit = chrono::Utc::now().timestamp() - i64::from(keep_days) * 86_400;
-        for s in list.iter().skip(1).filter(|s| s.time < limit) {
-            let _ = fs::remove_file(self.manifests().join(format!("{}.bin", s.id)));
-            let _ = fs::remove_file(self.manifests().join(format!("{}.json", s.id)));
+        let now = chrono::Utc::now().timestamp();
+        let limit = now - i64::from(keep_days) * 86_400;
+        let hourly = now - HOURLY_HOURS * 3600;
+        let mut days = HashSet::new();
+        let mut removed = false;
+        for (i, s) in self.list().iter().enumerate() {
+            let day = chrono::DateTime::from_timestamp(s.time, 0).map(|t| t.with_timezone(&chrono::Local).date_naive());
+            // `list` va du plus récent au plus ancien : le premier point vu pour un jour est le dernier de ce jour.
+            let first_of_day = days.insert(day);
+            let drop = i > 0 && (s.time < limit || (s.kind == AUTO && s.time < hourly && !first_of_day));
+            if drop {
+                let _ = fs::remove_file(self.manifests().join(format!("{}.bin", s.id)));
+                let _ = fs::remove_file(self.manifests().join(format!("{}.json", s.id)));
+                removed = true;
+            }
+        }
+        if !removed {
+            return Ok(());
         }
         let mut used = HashSet::new();
         for s in self.list() {
@@ -360,5 +381,43 @@ mod tests {
         fs::remove_file(root.join("a.txt")).unwrap();
         store.restore(&m, &root, &state(&root)).unwrap();
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"un");
+    }
+
+    #[test]
+    fn prune_thins_old_hourly_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("d");
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::new(tmp.path(), "f");
+        let mut point = |content: &str, kind: &str, time: i64| {
+            fs::write(root.join("a.txt"), content).unwrap();
+            let mut s = store.create(&root, &state(&root), kind).unwrap().unwrap();
+            s.time = time;
+            fs::write(store.manifests().join(format!("{}.json", s.id)), serde_json::to_vec(&s).unwrap()).unwrap();
+            s.id
+        };
+        let now = chrono::Utc::now().timestamp();
+        let day = |days: i64, hour: u32| {
+            let d = chrono::Local::now().date_naive() - chrono::Days::new(days as u64);
+            d.and_hms_opt(hour, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp()
+        };
+        let very_old = point("0", AUTO, day(40, 12));
+        let morning = point("1", AUTO, day(3, 9));
+        let manual = point("2", MANUAL, day(3, 12));
+        let evening = point("3", AUTO, day(3, 18));
+        let recent_a = point("4", AUTO, now - 5 * 3600);
+        let recent_b = point("5", AUTO, now - 3600);
+
+        store.prune(30).unwrap();
+        let kept: HashSet<String> = store.list().into_iter().map(|s| s.id).collect();
+        // Récents : tous gardés ; il y a 3 jours : le dernier automatique + le manuel ; trop vieux : supprimé.
+        for id in [&recent_a, &recent_b, &evening, &manual] {
+            assert!(kept.contains(id), "{id} aurait dû être gardé");
+        }
+        assert!(!kept.contains(&morning) && !kept.contains(&very_old));
+        // Le contenu d'un point gardé reste restaurable après le ménage des blocs.
+        let m = store.load(&evening).unwrap();
+        store.restore(&m, &root, &state(&root)).unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"3");
     }
 }
