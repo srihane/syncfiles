@@ -222,7 +222,9 @@ where
     };
     let listen_addr = SocketAddr::new(addr.ip(), port);
 
-    if !app.is_trusted(&peer_id) {
+    let mut first = None;
+    // On redemande l'association à une machine déjà connue quand elle nous a oubliés.
+    if !app.is_trusted(&peer_id) || initiate_pairing {
         let code = pairing_code(&app.identity.id, &peer_id);
         if initiate_pairing {
             app.add_pairing(&peer_id, Pairing { name: name.clone(), addr: listen_addr, code, incoming: false, responder: None });
@@ -231,6 +233,11 @@ where
             app.remove_pairing(&peer_id);
             match reply {
                 Ok(Ok(Msg::PairAccepted)) => app.add_device(&peer_id, &name, listen_addr),
+                // Une machine qui nous connaît déjà ouvre directement la session.
+                Ok(Ok(m)) if !matches!(m, Msg::PairRejected) => {
+                    app.add_device(&peer_id, &name, listen_addr);
+                    first = Some(m);
+                }
                 _ => {
                     app.log_activity("", "", "Association refusée", &name);
                     bail!("association refusée");
@@ -239,7 +246,11 @@ where
         } else {
             match timeout(Duration::from_secs(10), read_msg(&mut rd)).await {
                 Ok(Ok(Msg::PairRequest)) => {}
-                _ => bail!("machine inconnue"),
+                _ => {
+                    // Prévient l'autre machine qu'elle doit redemander l'association.
+                    let _ = write_msg(&mut wr, &Msg::PairRejected).await;
+                    bail!("machine inconnue");
+                }
             }
             let (tx, rx) = oneshot::channel();
             app.add_pairing(&peer_id, Pairing { name: name.clone(), addr: listen_addr, code, incoming: true, responder: Some(tx) });
@@ -260,7 +271,7 @@ where
         app.update_device_seen(&peer_id, &name, listen_addr);
     }
 
-    run_session(app, peer_id, name, listen_addr, rd, wr, outbound).await
+    run_session(app, peer_id, name, listen_addr, rd, wr, outbound, first).await
 }
 
 async fn run_session<R, W>(
@@ -271,6 +282,7 @@ async fn run_session<R, W>(
     mut rd: R,
     mut wr: W,
     outbound: bool,
+    first: Option<Msg>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -298,6 +310,9 @@ where
     });
 
     app.on_connected(&peer);
+    if let Some(m) = first {
+        app.handle_msg(&peer, m);
+    }
     loop {
         let msg = tokio::select! {
             m = timeout(Duration::from_secs(90), read_msg(&mut rd)) => m,

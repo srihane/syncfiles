@@ -294,7 +294,8 @@ function renderDevices() {
     ? S.devices.map((d) => `<div class="row">
         <div class="avatar">${I.laptop}<span class="dot ${d.online ? "on" : ""}"></span></div>
         <div class="grow"><div class="title">${esc(d.name)}</div>
-          <div class="sub">${d.online ? "En ligne" : "Hors ligne"}${d.address ? " · " + esc(d.address) : ""}</div></div>
+          <div class="sub">${d.forgotten ? "Ne reconnaît plus cette machine — associez-les à nouveau" : d.online ? "En ligne" : "Hors ligne"}${d.address ? " · " + esc(d.address) : ""}</div></div>
+        ${d.forgotten ? `<button class="btn primary" data-action="pair" data-id="${esc(d.id)}">${I.link} Réassocier</button>` : ""}
         <button class="btn ghost danger" data-action="remove-device" data-id="${esc(d.id)}">Retirer</button>
       </div>`).join("")
     : `<div class="list-empty">Aucune machine associée pour l'instant. Lancez SyncFiles sur une autre machine du même réseau : elle apparaîtra ci-dessous.</div>`;

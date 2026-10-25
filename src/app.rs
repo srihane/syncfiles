@@ -151,6 +151,8 @@ pub struct App {
     folders: Mutex<HashMap<String, Arc<Folder>>>,
     activity: Mutex<VecDeque<Activity>>,
     dialing: Mutex<HashSet<String>>,
+    /// Machines associées qui ne nous reconnaissent plus : il faut redemander l'association.
+    forgotten: Mutex<HashSet<String>>,
     pub dial_now: Notify,
     pub mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     pub events: broadcast::Sender<()>,
@@ -237,6 +239,7 @@ impl App {
             folders: Default::default(),
             activity: Default::default(),
             dialing: Default::default(),
+            forgotten: Default::default(),
             dial_now: Notify::new(),
             mdns: Mutex::new(None),
             events,
@@ -362,6 +365,7 @@ impl App {
             }
         }
         self.save_config();
+        self.forgotten.lock().remove(id);
         self.log_activity("", "", "Machine associée", name);
     }
 
@@ -388,6 +392,7 @@ impl App {
         }
         self.save_config();
         self.invitations.lock().retain(|i| i.device_id != id);
+        self.forgotten.lock().remove(id);
         for f in self.folders.lock().values() {
             f.remote.lock().remove(id);
             f.conflicts.lock().retain(|c| c.peer_id != id);
@@ -447,7 +452,7 @@ impl App {
     }
 
     pub async fn pair_with_device(self: &Arc<Self>, id: &str) -> Result<()> {
-        let addrs = self.discovered.lock().get(id).map(|d| d.addrs.clone()).unwrap_or_default();
+        let addrs = self.device_addrs(id);
         let mut last = anyhow!("Machine introuvable sur le réseau");
         for a in addrs {
             match self.pair_with_addr(a).await {
@@ -514,17 +519,10 @@ impl App {
     fn dial_all(self: &Arc<Self>) {
         let devices = self.config.lock().devices.clone();
         for d in devices {
-            if self.peers.lock().contains_key(&d.id) || self.dialing.lock().contains(&d.id) {
+            if self.peers.lock().contains_key(&d.id) || self.dialing.lock().contains(&d.id) || self.forgotten.lock().contains(&d.id) {
                 continue;
             }
-            let mut addrs: Vec<SocketAddr> = self.discovered.lock().get(&d.id).map(|x| x.addrs.clone()).unwrap_or_default();
-            for a in &d.addresses {
-                if let Ok(a) = a.parse() {
-                    if !addrs.contains(&a) {
-                        addrs.push(a);
-                    }
-                }
-            }
+            let addrs = self.device_addrs(&d.id);
             if addrs.is_empty() {
                 continue;
             }
@@ -543,6 +541,20 @@ impl App {
                 app.dialing.lock().remove(&d.id);
             });
         }
+    }
+
+    /// Adresses connues d'une machine : celles annoncées sur le réseau, puis celles mémorisées.
+    fn device_addrs(&self, id: &str) -> Vec<SocketAddr> {
+        let mut addrs: Vec<SocketAddr> = self.discovered.lock().get(id).map(|x| x.addrs.clone()).unwrap_or_default();
+        let saved = self.config.lock().device(id).map(|d| d.addresses.clone()).unwrap_or_default();
+        for a in saved {
+            if let Ok(a) = a.parse() {
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+        }
+        addrs
     }
 
     pub fn on_connected(&self, peer: &Peer) {
@@ -612,7 +624,20 @@ impl App {
 
     pub fn handle_msg(self: &Arc<Self>, peer: &Arc<Peer>, m: Msg) {
         match m {
-            Msg::Hello { .. } | Msg::PairRequest | Msg::PairAccepted | Msg::PairRejected | Msg::Ping => {}
+            Msg::Hello { .. } | Msg::PairAccepted | Msg::Ping => {}
+            // L'autre machine nous a oubliés mais nous la connaissons encore : on confirme.
+            Msg::PairRequest => {
+                self.forgotten.lock().remove(&peer.id);
+                peer.send(Msg::PairAccepted);
+                self.emit();
+            }
+            Msg::PairRejected => {
+                if self.forgotten.lock().insert(peer.id.clone()) {
+                    warn!("{} ne reconnaît plus cette machine", peer.name);
+                    self.log_activity("", "", "Association perdue", &peer.name);
+                }
+                peer.close.notify_one();
+            }
             Msg::ShareOffer { folder_id, label, policy } => {
                 let linked = self.folder_cfg(&folder_id).is_some_and(|f| f.link(&peer.id).is_some());
                 if linked {
@@ -1338,6 +1363,7 @@ impl App {
     pub fn snapshot(&self) -> Value {
         let config = self.config.lock().clone();
         let online: HashSet<String> = self.peers.lock().keys().cloned().collect();
+        let forgotten = self.forgotten.lock().clone();
         let folders_rt = self.folders.lock().clone();
 
         let folders: Vec<Value> = config
@@ -1373,7 +1399,7 @@ impl App {
             .iter()
             .map(|d| {
                 let addr = self.peers.lock().get(&d.id).map(|p| p.addr.to_string()).or_else(|| d.addresses.first().cloned());
-                json!({ "id": d.id, "name": d.name, "online": online.contains(&d.id), "address": addr })
+                json!({ "id": d.id, "name": d.name, "online": online.contains(&d.id), "address": addr, "forgotten": forgotten.contains(&d.id) })
             })
             .collect();
 

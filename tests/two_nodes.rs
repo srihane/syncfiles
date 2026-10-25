@@ -105,3 +105,41 @@ async fn pair_share_sync_and_conflicts() {
     wait_for("conflit levé sur B", || b.snapshot()["conflicts"].as_array().unwrap().is_empty()).await;
     assert_eq!(read(&da.join("hello.txt")).as_deref(), Some(&b"choix A"[..]));
 }
+
+/// Une machine a oublié l'autre : l'invitation ne peut pas passer tant qu'elles ne sont pas réassociées.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_after_one_side_forgets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (aid, bid) = (a.identity.id.clone(), b.identity.id.clone());
+
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("demande d'appairage sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    b.respond_pairing(&aid, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(&bid) && b.peers.lock().contains_key(&aid)).await;
+
+    // B retire A, A croit toujours être associée.
+    b.remove_device(&aid);
+    a.dial_now.notify_one();
+    wait_for("A apprend que B l'a oubliée", || a.snapshot()["devices"][0]["forgotten"] == true).await;
+
+    let da = tmp.path().join("A");
+    std::fs::create_dir_all(&da).unwrap();
+    let fid = a.add_folder("Test", da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+    a.share_folder(&fid, &bid, ConflictPolicy::KeepBoth).unwrap();
+
+    // Réassociation depuis A : B voit la demande, puis l'invitation.
+    a.pair_with_device(&bid).await.unwrap();
+    wait_for("demande de réassociation sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    b.respond_pairing(&aid, true).unwrap();
+    wait_for("invitation sur B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+    assert_eq!(a.snapshot()["devices"][0]["forgotten"], false);
+
+    // B oublie A de nouveau, mais cette fois c'est B qui redemande : A, qui la connaît, accepte d'office.
+    b.remove_device(&aid);
+    wait_for("déconnexion", || !b.peers.lock().contains_key(&aid)).await;
+    b.pair_with(&format!("127.0.0.1:{}", a.sync_port())).await.unwrap();
+    wait_for("B réassociée", || b.snapshot()["devices"].as_array().unwrap().len() == 1 && b.peers.lock().contains_key(&aid)).await;
+    wait_for("invitation renvoyée à B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+}
