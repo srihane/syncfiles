@@ -159,7 +159,45 @@ async fn browse(Query(q): Query<BrowseQuery>) -> ApiResult {
         }
     }
     dirs.sort_by_key(|d| d["name"].as_str().unwrap_or("").to_lowercase());
-    Ok(Json(json!({ "path": path, "parent": path.parent(), "home": home, "dirs": dirs })))
+    let drives = tokio::task::spawn_blocking(drives).await.unwrap_or_default();
+    Ok(Json(json!({ "path": path, "parent": path.parent(), "home": home, "dirs": dirs, "drives": drives })))
+}
+
+/// Disques et volumes où l'on peut choisir un dossier, en plus du disque système.
+#[cfg(windows)]
+fn drives() -> Vec<Value> {
+    (b'A'..=b'Z')
+        .map(|l| format!("{}:\\", l as char))
+        .filter(|root| std::fs::read_dir(root).is_ok())
+        .map(|root| json!({ "name": format!("Disque {}", &root[..2]), "path": root }))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn drives() -> Vec<Value> {
+    let mut out = vec![json!({ "name": "Disque système", "path": "/" })];
+    let user = std::env::var("USER").unwrap_or_default();
+    let mounts = if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Volumes")]
+    } else {
+        vec![PathBuf::from("/media").join(&user), PathBuf::from("/run/media").join(&user), PathBuf::from("/media"), PathBuf::from("/mnt")]
+    };
+    for dir in mounts {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            let path = e.path();
+            // Sur macOS, le disque système apparaît aussi dans /Volumes, sous forme de lien vers /.
+            if path.canonicalize().is_ok_and(|p| p == std::path::Path::new("/")) || !path.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || out.iter().any(|d| d["path"] == json!(path)) || path == PathBuf::from("/media").join(&user) {
+                continue;
+            }
+            out.push(json!({ "name": name, "path": path }));
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]

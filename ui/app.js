@@ -11,6 +11,7 @@ const I = {
   share: svg('<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>'),
   pause: svg('<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>'),
   play: svg('<path d="M7 5v14l11-7z"/>'),
+  drive: svg('<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13 7.5 5h9L19 13"/><path d="M17 16.5h.01"/>'),
   refresh: svg('<path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8"/><path d="M21 4v5h-5M3 20v-5h5"/>'),
   open: svg('<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
   trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>'),
@@ -390,6 +391,7 @@ function pickFolder(start) {
       <div class="modal-body"><div class="picker">
         <div class="picker-path"><button class="icon-btn" data-up title="Dossier parent">${I.up}</button>
           <button class="icon-btn" data-home title="Dossier personnel">${I.home}</button><code></code></div>
+        <div class="picker-drives"></div>
         <div class="picker-list"></div></div>
         <div class="field" style="margin:14px 0 0"><label>Nouveau sous-dossier (optionnel)</label>
           <input class="input" data-new placeholder="ex. Photos partagées"></div></div>
@@ -401,6 +403,12 @@ function pickFolder(start) {
         const d = await api("GET", "/api/browse?path=" + encodeURIComponent(p || ""));
         current = d.path; parent = d.parent;
         $("code", m.el).textContent = "‎" + d.path;
+        $("[data-up]", m.el).disabled = !parent;
+        const drives = d.drives || [];
+        $(".picker-drives", m.el).innerHTML = drives.length > 1
+          ? `<span class="soft">Disques</span>${drives.map((x) => `<button class="chip ${current.startsWith(x.path) && !drives.some((y) => y.path.length > x.path.length && current.startsWith(y.path)) ? "on" : ""}"
+              data-path="${esc(x.path)}" title="${esc(x.path)}">${I.drive}${esc(x.name)}</button>`).join("")}`
+          : "";
         $(".picker-list", m.el).innerHTML = d.dirs.length
           ? d.dirs.map((x) => `<button data-path="${esc(x.path)}">${I.folder}${esc(x.name)}</button>`).join("")
           : `<div class="list-empty">Aucun sous-dossier</div>`;
@@ -412,8 +420,9 @@ function pickFolder(start) {
       if (e.target.closest("[data-up]") && parent) load(parent);
       if (e.target.closest("[data-home]")) load("");
       if (e.target.closest("[data-choose]")) {
-        const sub = $("[data-new]", m.el).value.trim().replace(/\//g, "-");
-        const chosen = sub ? current.replace(/\/$/, "") + "/" + sub : current;
+        const sep = current.includes("\\") ? "\\" : "/";
+        const sub = $("[data-new]", m.el).value.trim().replace(/[\\/]/g, "-");
+        const chosen = sub ? current.replace(/[\\/]$/, "") + sep + sub : current;
         resolve(chosen); // avant close(), qui résout à null comme une annulation
         m.close();
       }
