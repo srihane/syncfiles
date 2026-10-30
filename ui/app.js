@@ -314,7 +314,7 @@ function renderDevices() {
 
   $("#view").innerHTML = `
     <div class="section-head"><div><h2>Vos machines</h2><p>Les machines associées peuvent échanger des dossiers avec celle-ci, de façon chiffrée.</p></div>
-      <button class="btn" data-action="pair-ip">${I.plus} Associer par adresse</button></div>
+      <button class="btn" data-action="pair-ip">${I.plus} Associer manuellement</button></div>
     <div class="list">${mine}</div>
     <h3 class="sub">À proximité</h3>
     <div class="list">${near}</div>`;
@@ -855,11 +855,11 @@ function confirmDialog(title, text, okLabel, onOk) {
 }
 
 function pairByAddress() {
-  const m = modal(`${head("Associer par adresse", "Utile si la machine n'apparaît pas automatiquement (réseau différent, VPN…).")}
+  const m = modal(`${head("Associer manuellement", "Si l'autre machine n'apparaît pas dans « À proximité ».")}
     <div class="modal-body">
-      <div class="field"><label>Adresse de l'autre machine</label><input class="input" data-addr placeholder="192.168.1.20">
-        <span class="hint">Elle est affichée dans l'onglet « Machines » de l'autre SyncFiles.</span></div>
-      ${S.me.address ? `<div class="field" style="margin:0"><label>Adresse de cette machine</label><code>${esc(S.me.address)}</code></div>` : ""}
+      <div class="field"><label>Identifiant ou adresse IP de l'autre machine</label><input class="input" data-addr placeholder="ABCD-EFGH-… ou 192.168.1.20">
+        <span class="hint">L'identifiant est affiché en haut de l'interface de l'autre SyncFiles (les premiers groupes suffisent). Sur un autre réseau ou via VPN, utilisez son adresse IP.</span></div>
+      <div class="field" style="margin:0"><label>Cette machine</label><code>${esc(S.me.id)}</code>${S.me.address ? ` <code>${esc(S.me.address)}</code>` : ""}</div>
     </div>
     <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-go>${I.link} Associer</button></div>`);
   const go = async () => {

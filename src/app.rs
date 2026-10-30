@@ -36,6 +36,7 @@ pub struct Options {
     pub ui: bool,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct Discovered {
     pub name: String,
     pub addrs: Vec<SocketAddr>,
@@ -154,6 +155,8 @@ pub struct App {
     /// Machines associées qui ne nous reconnaissent plus : il faut redemander l'association.
     forgotten: Mutex<HashSet<String>>,
     pub dial_now: Notify,
+    /// Relance tout de suite la recherche des machines du réseau local.
+    pub rediscover: Notify,
     pub mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     pub events: broadcast::Sender<()>,
     pub acceptor: TlsAcceptor,
@@ -165,6 +168,14 @@ pub struct App {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// Un identifiant de machine (ou son début, au moins 8 caractères) normalisé sans tirets ni espaces,
+/// ou `None` si `s` ressemble plutôt à une adresse (IP, port, nom d'hôte avec un point).
+fn as_device_id(s: &str) -> Option<String> {
+    let id: String = s.chars().filter(|c| !matches!(c, '-' | ' ')).collect::<String>().to_ascii_uppercase();
+    let base32 = id.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c));
+    (id.len() >= 8 && base32 && id.chars().any(|c| c.is_ascii_alphabetic())).then_some(id)
 }
 
 fn expand_home(p: &str) -> PathBuf {
@@ -241,6 +252,7 @@ impl App {
             dialing: Default::default(),
             forgotten: Default::default(),
             dial_now: Notify::new(),
+            rediscover: Notify::new(),
             mdns: Mutex::new(None),
             events,
             acceptor,
@@ -435,9 +447,17 @@ impl App {
         Ok(())
     }
 
-    /// Lance l'association avec la machine à cette adresse (IP, IP:port ou nom d'hôte).
+    /// Lance l'association avec la machine à cette adresse (IP, IP:port ou nom d'hôte)
+    /// ou portant cet identifiant (celui affiché en haut de l'interface de l'autre machine).
     pub async fn pair_with(self: &Arc<Self>, addr: &str) -> Result<()> {
         let addr = addr.trim();
+        let by_id = match as_device_id(addr) {
+            Some(wanted) => Some(self.find_by_id(&wanted).await?),
+            None => None,
+        };
+        if let Some(Some(id)) = by_id {
+            return self.pair_with_device(&id).await;
+        }
         let with_port = if addr.parse::<SocketAddr>().is_ok() || addr.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
             addr.to_string()
         } else {
@@ -447,8 +467,43 @@ impl App {
             .await
             .ok()
             .and_then(|mut it| it.next())
-            .ok_or_else(|| anyhow!("Adresse invalide : {addr}"))?;
+            .ok_or_else(|| match by_id {
+                // Ni une machine du réseau, ni un nom d'hôte : c'était sans doute un identifiant.
+                Some(_) => anyhow!(
+                    "Aucune machine « {addr} » sur le réseau local. Vérifiez que SyncFiles est lancé sur l'autre machine et qu'elle est sur le même Wi-Fi, \
+                     ou saisissez son adresse IP (affichée dans « Associer manuellement » sur l'autre machine)."
+                ),
+                None => anyhow!("Adresse invalide : {addr}"),
+            })?;
         self.pair_with_addr(target).await
+    }
+
+    /// Retrouve sur le réseau local la machine dont l'identifiant commence par `wanted`
+    /// (sans tirets), en relançant la recherche si elle n'est pas encore connue.
+    async fn find_by_id(&self, wanted: &str) -> Result<Option<String>> {
+        if as_device_id(&self.identity.id).is_some_and(|me| me.starts_with(wanted)) {
+            bail!("C'est l'identifiant de cette machine : saisissez celui de l'autre machine");
+        }
+        let find = || {
+            let found: Vec<String> =
+                self.discovered.lock().keys().filter(|id| as_device_id(id).is_some_and(|x| x.starts_with(wanted))).cloned().collect();
+            found
+        };
+        let mut found = find();
+        if found.is_empty() {
+            self.rediscover.notify_one();
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                found = find();
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        match found.len() {
+            0 | 1 => Ok(found.pop()),
+            _ => bail!("Plusieurs machines correspondent : saisissez l'identifiant complet"),
+        }
     }
 
     pub async fn pair_with_device(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -1610,4 +1665,18 @@ async fn read_at(path: &Path, offset: u64, size: u32) -> Result<Vec<u8>> {
     let mut buf = vec![0; size as usize];
     f.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_device_id;
+
+    #[test]
+    fn device_id_or_address() {
+        assert_eq!(as_device_id("pbhz-ndsh-pjr3 34my").as_deref(), Some("PBHZNDSHPJR334MY"));
+        assert!(as_device_id("192.168.1.20").is_none());
+        assert!(as_device_id("192.168.1.20:22100").is_none());
+        assert!(as_device_id("monpc.local").is_none());
+        assert!(as_device_id("ABCD").is_none());
+    }
 }
