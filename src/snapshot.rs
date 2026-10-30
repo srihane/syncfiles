@@ -1,8 +1,9 @@
 //! Points de restauration d'un dossier : un manifeste (liste des fichiers) par point,
 //! et le contenu stocké par blocs dédupliqués, pour pouvoir rembobiner le dossier.
 //!
-//! Disposition : `<home>/snapshots/<dossier>/manifests/<id>.{bin,json}` et
-//! `<home>/snapshots/<dossier>/blocks/<2 hex>/<hash>`. Un bloc commun à plusieurs points
+//! Disposition : `<racine>/<dossier>/manifests/<id>.{bin,json}` et
+//! `<racine>/<dossier>/blocks/<2 hex>/<hash>`, où la racine est `<home>/snapshots` par défaut
+//! ou l'emplacement choisi pour ce dossier. Un bloc commun à plusieurs points
 //! (ou à plusieurs fichiers) n'est stocké qu'une fois.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -81,7 +82,43 @@ fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 
 impl Store {
     pub fn new(home: &Path, folder_id: &str) -> Self {
-        Self { dir: home.join("snapshots").join(folder_id) }
+        Self::at(home.join("snapshots"), folder_id)
+    }
+
+    /// Points du dossier `folder_id` rangés sous `root` (un sous-dossier par dossier synchronisé).
+    pub fn at(root: impl Into<PathBuf>, folder_id: &str) -> Self {
+        Self { dir: root.into().join(folder_id) }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Déplace tous les points vers `dest` (même disque : simple renommage ; sinon copie
+    /// vérifiée puis suppression de l'ancien emplacement). En cas d'échec, l'ancien
+    /// emplacement reste intact et la copie partielle est effacée.
+    pub fn move_to(&self, dest: &Store) -> Result<()> {
+        if dest.dir == self.dir {
+            return Ok(());
+        }
+        if dest.dir.exists() && fs::read_dir(&dest.dir).map(|mut d| d.next().is_some()).unwrap_or(true) {
+            bail!("{} existe déjà et n'est pas vide", dest.dir.display());
+        }
+        if !self.dir.exists() {
+            return Ok(());
+        }
+        let parent = dest.dir.parent().unwrap_or(&dest.dir);
+        fs::create_dir_all(parent).with_context(|| format!("Impossible de créer {}", parent.display()))?;
+        let _ = fs::remove_dir(&dest.dir);
+        if fs::rename(&self.dir, &dest.dir).is_ok() {
+            return Ok(());
+        }
+        if let Err(e) = copy_tree(&self.dir, &dest.dir) {
+            let _ = fs::remove_dir_all(&dest.dir);
+            return Err(e.context(format!("copie vers {}", dest.dir.display())));
+        }
+        fs::remove_dir_all(&self.dir).with_context(|| format!("Copie faite, mais impossible d'effacer {}", self.dir.display()))?;
+        Ok(())
     }
 
     fn manifests(&self) -> PathBuf {
@@ -311,6 +348,25 @@ impl Store {
     }
 }
 
+/// Copie `src` dans `dest` (qui ne doit pas exister) et vérifie la taille de chaque fichier.
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    for e in WalkDir::new(src) {
+        let e = e?;
+        let rel = e.path().strip_prefix(src)?;
+        let target = dest.join(rel);
+        if e.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if e.file_type().is_file() {
+            let n = fs::copy(e.path(), &target)?;
+            File::open(&target)?.sync_all()?;
+            if n != e.metadata()?.len() || fs::metadata(&target)?.len() != n {
+                bail!("copie incomplète de {}", rel.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn diff(m: &Manifest, current: &[FileInfo]) -> Diff {
     let cur: HashMap<&str, &FileInfo> = current.iter().filter(|f| !f.deleted).map(|f| (f.path.as_str(), f)).collect();
     let mut d = Diff::default();
@@ -365,6 +421,36 @@ mod tests {
         assert_eq!(fs::read(root.join("sous/gros.bin")).unwrap(), big);
         assert!(!root.join("intrus.txt").exists());
         assert!(diff(&m, &state(&root)).restore.is_empty());
+    }
+
+    #[test]
+    fn move_keeps_points_restorable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("d");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "un").unwrap();
+        let store = Store::new(tmp.path(), "f");
+        let s = store.create(&root, &state(&root), MANUAL).unwrap().unwrap();
+
+        let dest = Store::at(tmp.path().join("ailleurs"), "f");
+        store.move_to(&dest).unwrap();
+        assert!(!store.dir().exists());
+        assert_eq!(dest.list().len(), 1);
+
+        // Copie (comme entre deux disques) puis retour.
+        copy_tree(dest.dir(), store.dir()).unwrap();
+        assert_eq!(store.list().len(), 1);
+        fs::remove_dir_all(dest.dir()).unwrap();
+
+        // Destination déjà occupée : refus, rien n'est perdu.
+        fs::create_dir_all(dest.dir()).unwrap();
+        fs::write(dest.dir().join("x"), "x").unwrap();
+        assert!(store.move_to(&dest).is_err());
+        assert_eq!(store.list().len(), 1);
+
+        fs::remove_file(root.join("a.txt")).unwrap();
+        store.restore(&store.load(&s.id).unwrap(), &root, &state(&root)).unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"un");
     }
 
     #[test]

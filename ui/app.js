@@ -267,6 +267,7 @@ function renderFolders() {
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
         <button data-action="versions" data-id="${f.id}">${I.history} Historique des versions</button>
+        <button data-action="versions-location" data-id="${f.id}">${I.drive} Emplacement des versions</button>
         <button data-action="open" data-id="${f.id}">${I.open} Ouvrir le dossier</button>
         <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
         <button data-action="reset-folder" data-id="${f.id}">${I.refresh} Réinitialiser la synchro</button>
@@ -431,8 +432,20 @@ function pickFolder(start) {
   });
 }
 
+/** Champ « Emplacement des versions » (vide = par défaut, dans la config de SyncFiles). */
+const versionsField = (value) => `<div class="field"><label>Emplacement des versions <span style="font-weight:400;color:var(--muted)">(optionnel)</span></label>
+  <div class="input-row"><input class="input" data-snapdir placeholder="Par défaut : avec la configuration de SyncFiles" value="${esc(value || "")}">
+  <button class="btn" data-browse-snapdir>Parcourir…</button></div>
+  <span class="hint">Où garder l'historique de ce dossier sur cette machine — par exemple un autre disque. Modifiable plus tard.</span></div>`;
+
+async function browseVersionsField(root) {
+  const inp = $("[data-snapdir]", root);
+  const p = await pickFolder(inp.value);
+  if (p) inp.value = homeShort(p);
+}
+
 function addFolderWizard() {
-  const st = { step: 0, path: "", label: "", selected: new Set(), policy: "keep_both" };
+  const st = { step: 0, path: "", label: "", snapdir: "", selected: new Set(), policy: "keep_both" };
   const m = modal(`<div data-content></div>`);
   const steps = () => [0, 1, 2].map((i) => i <= st.step);
   const draw = () => {
@@ -445,6 +458,7 @@ function addFolderWizard() {
             <button class="btn" data-browse>Parcourir…</button></div>
             <span class="hint">Le dossier est créé s'il n'existe pas encore.</span></div>
           <div class="field"><label>Nom affiché</label><input class="input" data-label placeholder="ex. Projets" value="${esc(st.label)}"></div>
+          ${versionsField(st.snapdir)}
         </div>
         <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-next>Continuer</button></div>`;
     } else if (st.step === 1) {
@@ -476,10 +490,11 @@ function addFolderWizard() {
   const save0 = () => {
     st.path = $("[data-path]", m.el).value.trim();
     st.label = $("[data-label]", m.el).value.trim();
+    st.snapdir = $("[data-snapdir]", m.el).value.trim();
   };
   const create = async () => {
     const shares = [...st.selected].map((device_id) => ({ device_id, policy: st.policy }));
-    if (await run(() => api("POST", "/api/folders", { label: st.label, path: st.path, shares }), "Dossier ajouté")) m.close();
+    if (await run(() => api("POST", "/api/folders", { label: st.label, path: st.path, shares, snapshot_dir: st.snapdir }), "Dossier ajouté")) m.close();
   };
   m.el.addEventListener("input", (e) => {
     if (e.target.matches("[data-path]") && !$("[data-label]", m.el).dataset.touched) {
@@ -489,7 +504,9 @@ function addFolderWizard() {
   });
   m.el.addEventListener("keydown", (e) => { if (e.key === "Enter" && st.step === 0) $("[data-next]", m.el).click(); });
   m.el.addEventListener("click", async (e) => {
-    if (e.target.closest("[data-browse]")) {
+    if (e.target.closest("[data-browse-snapdir]")) {
+      await browseVersionsField(m.el);
+    } else if (e.target.closest("[data-browse]")) {
       save0();
       const p = await pickFolder(st.path);
       if (p) {
@@ -574,20 +591,24 @@ function acceptInvitation(deviceId, folderId) {
       ${existing ? `<p>Ce dossier existe déjà ici (${esc(homeShort(existing.path))}) : il sera aussi synchronisé avec cette machine.</p>`
       : `<div class="field"><label>Où l'enregistrer sur cette machine ?</label>
           <div class="input-row"><input class="input" data-path value="~/${esc(inv.label)}"><button class="btn" data-browse>Parcourir…</button></div>
-          <span class="hint">Si le dossier contient déjà des fichiers, ils seront fusionnés.</span></div>`}
+          <span class="hint">Si le dossier contient déjà des fichiers, ils seront fusionnés.</span></div>
+        ${versionsField("")}`}
       <div class="field"><label>En cas de conflit</label>${policyOptions("policy", inv.policy)}
         <span class="hint">Proposé par « ${esc(inv.device_name)} » — vous pouvez le changer.</span></div>
     </div>
     <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-accept>Accepter</button></div>`);
   bindOptions(m.el);
   m.el.addEventListener("click", async (e) => {
-    if (e.target.closest("[data-browse]")) {
+    if (e.target.closest("[data-browse-snapdir]")) {
+      await browseVersionsField(m.el);
+    } else if (e.target.closest("[data-browse]")) {
       const p = await pickFolder($("[data-path]", m.el).value);
       if (p) $("[data-path]", m.el).value = homeShort(p);
     } else if (e.target.closest("[data-accept]")) {
       const path = existing ? "" : $("[data-path]", m.el).value.trim();
+      const snapshot_dir = existing ? "" : $("[data-snapdir]", m.el).value.trim();
       const policy = m.el.querySelector("input[name=policy]:checked").value;
-      if (await run(() => api("POST", "/api/invitations/accept", { device_id: deviceId, folder_id: folderId, path, policy }), "Dossier ajouté")) m.close();
+      if (await run(() => api("POST", "/api/invitations/accept", { device_id: deviceId, folder_id: folderId, path, policy, snapshot_dir }), "Dossier ajouté")) m.close();
     }
   });
 }
@@ -638,6 +659,7 @@ async function versionsDialog(folderId) {
     $("[data-step]", m.el).innerHTML = `${head(`Historique de « ${esc(f.label)} »`, "Choisissez le moment auquel vous voulez revenir.", [true, false])}
       <div class="modal-body">
         <p class="hint" style="margin:0 0 14px">Cette machine enregistre une version du dossier <b>chaque heure</b> s'il a changé (gardées 48 h), puis <b>une par jour</b> pendant ${f.snapshot_days} jours. Ces versions restent sur cette machine et ne sont pas synchronisées.</p>
+        <p class="hint" style="margin:-6px 0 14px">Rangées dans <code title="${esc(f.snapshot_dir)}">${esc(homeShort(f.snapshot_dir))}</code> · <a href="#" data-location>Changer d'emplacement…</a></p>
         ${list}
       </div>
       <div class="modal-foot"><span class="left hint">${st.versions?.length ? `Espace utilisé : ${bytes(st.usage)}` : ""}</span>
@@ -710,7 +732,11 @@ async function versionsDialog(folderId) {
   m.el.addEventListener("input", (e) => { if (e.target.matches("[data-path]")) st.path = e.target.value; });
   m.el.addEventListener("click", async (e) => {
     const go = e.target.closest("[data-go]");
-    if (e.target.closest("[data-create]")) {
+    if (e.target.closest("[data-location]")) {
+      e.preventDefault();
+      m.close();
+      versionsLocationDialog(folderId);
+    } else if (e.target.closest("[data-create]")) {
       e.target.closest("[data-create]").disabled = true;
       if (await run(() => api("POST", `/api/folders/${folderId}/versions`), "Version enregistrée")) await load();
       else drawList();
@@ -745,6 +771,54 @@ async function versionsDialog(folderId) {
   });
   drawList();
   load();
+}
+
+/** Choisit où ranger les versions d'un dossier ; celles qui existent y sont déplacées. */
+async function versionsLocationDialog(folderId) {
+  const f = S.folders.find((x) => x.id === folderId);
+  if (!f) return;
+  // L'emplacement choisi est le dossier parent : SyncFiles y crée un sous-dossier par dossier synchronisé.
+  const rootOf = (p) => p.replace(/[\\/][^\\/]*$/, "");
+  const m = modal(`${head("Emplacement des versions", `Historique de « ${esc(f.label)} » sur cette machine.`)}
+    <div class="modal-body">
+      <div class="field"><label>Actuellement</label><code title="${esc(f.snapshot_dir)}">${esc(homeShort(f.snapshot_dir))}</code>
+        <span class="hint" data-usage>${f.snapshot_dir_custom ? "" : "Emplacement par défaut, avec la configuration de SyncFiles. "}</span></div>
+      <div class="field"><label>Nouvel emplacement</label>
+        <div class="input-row"><input class="input" data-snapdir value="${esc(f.snapshot_dir_custom ? homeShort(rootOf(f.snapshot_dir)) : "")}" placeholder="ex. D:\\Sauvegardes ou /Volumes/Externe/Versions">
+        <button class="btn" data-browse-snapdir>Parcourir…</button></div>
+        <span class="hint">Un sous-dossier <code>${esc(f.id)}</code> y sera créé. Choisissez un emplacement en dehors des dossiers synchronisés.</span></div>
+      <div class="notice">Les versions existantes sont <b>déplacées</b> (copiées puis effacées de l'ancien emplacement si c'est un autre disque). En cas d'erreur, rien n'est perdu.</div>
+    </div>
+    <div class="modal-foot">${f.snapshot_dir_custom ? `<button class="btn left" data-default>Revenir à l'emplacement par défaut</button>` : ""}
+      <button class="btn" data-close>Annuler</button><button class="btn primary" data-move>Déplacer</button></div>`);
+  api("GET", `/api/folders/${folderId}/versions`).then((d) => {
+    const u = $("[data-usage]", m.el);
+    if (u) u.textContent += `${plural(d.versions.length, "version")} · ${bytes(d.disk_usage)}`;
+  }).catch(() => {});
+  const move = async (btn, path) => {
+    const label = btn.innerHTML;
+    m.el.querySelectorAll(".modal-foot .btn").forEach((b) => (b.disabled = true));
+    btn.innerHTML = `<span class="spinner"></span> Déplacement…`;
+    try {
+      const r = await api("POST", `/api/folders/${folderId}/versions/location`, { path });
+      toast(`Versions rangées dans ${homeShort(r.path)}`);
+      refresh();
+      m.close();
+    } catch (err) {
+      toast(err.message, true);
+      m.el.querySelectorAll(".modal-foot .btn").forEach((b) => (b.disabled = false));
+      btn.innerHTML = label;
+    }
+  };
+  m.el.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-browse-snapdir]")) await browseVersionsField(m.el);
+    else if (e.target.closest("[data-default]")) move(e.target.closest("[data-default]"), "");
+    else if (e.target.closest("[data-move]")) {
+      const path = $("[data-snapdir]", m.el).value.trim();
+      if (!path) return toast("Choisissez un emplacement", true);
+      move(e.target.closest("[data-move]"), path);
+    }
+  });
 }
 
 function textPrompt(title, sub, label, value, onSave) {
@@ -851,6 +925,7 @@ const actions = {
     run(() => api("POST", `/api/folders/${d.id}`, { paused: !f.paused }), f.paused ? "Synchro reprise" : "Synchro en pause");
   },
   versions: (d) => versionsDialog(d.id),
+  "versions-location": (d) => versionsLocationDialog(d.id),
   "rename-folder": (d) => {
     const f = S.folders.find((x) => x.id === d.id);
     textPrompt("Renommer le dossier", "Le dossier sur le disque n'est pas renommé.", "Nom affiché", f.label,

@@ -67,6 +67,10 @@ pub struct FolderConfig {
     /// Durée de conservation des points de restauration, en jours.
     #[serde(default = "default_snapshot_days")]
     pub snapshot_days: u32,
+    /// Où ranger les points de restauration (un sous-dossier par dossier synchronisé).
+    /// `None` : dans le dossier de configuration de SyncFiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<PathBuf>,
     #[serde(default)]
     pub links: Vec<FolderLink>,
 }

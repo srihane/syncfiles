@@ -801,7 +801,60 @@ impl App {
     // --- Points de restauration -----------------------------------------------------
 
     pub fn snapshots(&self, folder_id: &str) -> snapshot::Store {
-        snapshot::Store::new(&self.opts.home, folder_id)
+        let root = self.config.lock().folder(folder_id).and_then(|f| f.snapshot_dir.clone());
+        match root {
+            Some(root) => snapshot::Store::at(root, folder_id),
+            None => snapshot::Store::new(&self.opts.home, folder_id),
+        }
+    }
+
+    /// Les points ne s'écrivent que si leur emplacement est joignable : un disque externe
+    /// débranché ne doit pas se remplir à la place sur le disque système (ex. sous /Volumes).
+    fn check_snapshot_dir(&self, folder_id: &str) -> Result<()> {
+        let root = self.config.lock().folder(folder_id).and_then(|f| f.snapshot_dir.clone());
+        match root {
+            Some(root) if !root.is_dir() => bail!("Emplacement des versions introuvable : {} (disque débranché ?)", root.display()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Change l'emplacement des points de restauration de `folder_id` et y déplace ceux
+    /// qui existent déjà. `dir` vide : retour à l'emplacement par défaut.
+    pub async fn move_snapshots(&self, folder_id: &str, dir: &str) -> Result<PathBuf> {
+        let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        let root = if dir.trim().is_empty() {
+            None
+        } else {
+            let root = expand_home(dir.trim());
+            if !root.is_absolute() {
+                bail!("Choisissez un chemin complet");
+            }
+            // Rangés dans un dossier synchronisé, les points seraient envoyés aux autres machines.
+            if let Some(s) = self.config.lock().folders.iter().find(|s| root.starts_with(&s.path)) {
+                bail!("Choisissez un emplacement en dehors du dossier synchronisé « {} »", s.label);
+            }
+            Some(root)
+        };
+        let _guard = f.op.lock().await;
+        let from = self.snapshots(folder_id);
+        let to = match &root {
+            Some(r) => snapshot::Store::at(r, folder_id),
+            None => snapshot::Store::new(&self.opts.home, folder_id),
+        };
+        let dest = to.dir().to_path_buf();
+        if let Some(r) = &root {
+            tokio::fs::create_dir_all(r).await.with_context(|| format!("Impossible de créer {}", r.display()))?;
+        }
+        tokio::task::spawn_blocking(move || from.move_to(&to)).await??;
+        let label = {
+            let mut c = self.config.lock();
+            let cfg = c.folder_mut(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+            cfg.snapshot_dir = root;
+            cfg.label.clone()
+        };
+        self.save_config();
+        self.log_activity(&label, &dest.to_string_lossy(), "Versions déplacées", "");
+        Ok(dest)
     }
 
     /// Un point automatique par heure et par dossier (s'il y a eu des changements),
@@ -847,6 +900,7 @@ impl App {
         let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
         let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
         let _guard = f.op.lock().await;
+        self.check_snapshot_dir(folder_id)?;
         let files = self.current_files(&f, &cfg, false).await?;
         let store = self.snapshots(folder_id);
         let (root, days, kind) = (cfg.path.clone(), cfg.snapshot_days, kind.to_string());
@@ -873,12 +927,14 @@ impl App {
     /// ne reçoivent la version restaurée qu'à la reprise de la synchro.
     pub async fn restore_snapshot(&self, folder_id: &str, version: &str) -> Result<snapshot::RestoreReport> {
         let f = self.folder(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
-        let store = self.snapshots(folder_id);
-        let manifest = store.load(version)?;
-        let version_time = manifest.summary.time;
+        self.check_snapshot_dir(folder_id)?;
+        self.snapshots(folder_id).load(version)?;
         self.update_folder(folder_id, None, Some(true), None)?;
         let cfg = self.folder_cfg(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
         let _guard = f.op.lock().await;
+        let store = self.snapshots(folder_id);
+        let manifest = store.load(version)?;
+        let version_time = manifest.summary.time;
         let current = self.current_files(&f, &cfg, true).await?;
         let root = cfg.path.clone();
         let report = tokio::task::spawn_blocking(move || {
@@ -1275,7 +1331,7 @@ impl App {
         } else {
             label.trim().to_string()
         };
-        let cfg = FolderConfig { id: random_id(), label, path, mode, paused: false, snapshot_days: 30, links: vec![] };
+        let cfg = FolderConfig { id: random_id(), label, path, mode, paused: false, snapshot_days: 30, snapshot_dir: None, links: vec![] };
         self.config.lock().folders.push(cfg.clone());
         self.save_config();
         self.start_folder(&cfg);
@@ -1388,7 +1444,7 @@ impl App {
                 bail!("Ce dossier est déjà synchronisé");
             }
             tokio::fs::create_dir_all(&path).await.context("Impossible de créer le dossier")?;
-            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, snapshot_days: 30, links: vec![link] };
+            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, snapshot_days: 30, snapshot_dir: None, links: vec![link] };
             self.config.lock().folders.push(cfg.clone());
             self.save_config();
             self.start_folder(&cfg);
@@ -1482,11 +1538,13 @@ impl App {
                         })
                     })
                     .collect();
-                let versions = self.snapshots(&f.id).list();
+                let store = self.snapshots(&f.id);
+                let versions = store.list();
                 json!({
                     "id": f.id, "label": f.label, "path": f.path, "mode": f.mode, "paused": f.paused,
                     "versions": versions.len(), "last_version": versions.first().map(|v| v.time),
                     "snapshot_days": f.snapshot_days,
+                    "snapshot_dir": store.dir(), "snapshot_dir_custom": f.snapshot_dir.is_some(),
                     "status": status, "links": links,
                 })
             })

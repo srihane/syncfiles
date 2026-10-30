@@ -63,6 +63,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/folders/:id/open", post(open_folder))
         .route("/api/folders/:id/reset", post(reset_folder))
         .route("/api/folders/:id/versions", get(list_versions).post(create_version))
+        .route("/api/folders/:id/versions/location", post(move_versions))
         .route("/api/folders/:id/versions/:version/diff", get(version_diff))
         .route("/api/folders/:id/versions/:version/restore", post(restore_version))
         .route("/api/folders/:id/versions/:version/export", post(export_version))
@@ -206,10 +207,19 @@ struct AddFolder {
     path: String,
     #[serde(default)]
     shares: Vec<ShareBody>,
+    /// Emplacement des points de restauration (vide : par défaut).
+    #[serde(default)]
+    snapshot_dir: String,
 }
 
 async fn add_folder(State(app): AppState, Json(b): Json<AddFolder>) -> ApiResult {
     let id = app.add_folder(&b.label, &b.path, FolderMode::SendReceive).await?;
+    if !b.snapshot_dir.trim().is_empty() {
+        if let Err(e) = app.move_snapshots(&id, &b.snapshot_dir).await {
+            let _ = app.remove_folder(&id);
+            return Err(e.into());
+        }
+    }
     for s in b.shares {
         app.share_folder(&id, &s.device_id, s.policy)?;
     }
@@ -268,6 +278,17 @@ async fn open_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult 
 async fn reset_folder(State(app): AppState, Path(id): Path<String>) -> ApiResult {
     app.reset_folder(&id).await?;
     ok()
+}
+
+#[derive(Deserialize)]
+struct LocationBody {
+    #[serde(default)]
+    path: String,
+}
+
+async fn move_versions(State(app): AppState, Path(id): Path<String>, Json(b): Json<LocationBody>) -> ApiResult {
+    let path = app.move_snapshots(&id, &b.path).await?;
+    Ok(Json(json!({ "path": path })))
 }
 
 async fn list_versions(State(app): AppState, Path(id): Path<String>) -> ApiResult {
@@ -336,10 +357,16 @@ struct InvitationBody {
     #[serde(default)]
     path: String,
     policy: Option<ConflictPolicy>,
+    #[serde(default)]
+    snapshot_dir: String,
 }
 
 async fn accept_invitation(State(app): AppState, Json(b): Json<InvitationBody>) -> ApiResult {
     app.accept_invitation(&b.device_id, &b.folder_id, &b.path, b.policy).await?;
+    if !b.snapshot_dir.trim().is_empty() {
+        // Le dossier est déjà accepté : un emplacement refusé n'annule pas le partage.
+        app.move_snapshots(&b.folder_id, &b.snapshot_dir).await.map_err(|e| e.context("Dossier ajouté, mais emplacement des versions refusé"))?;
+    }
     ok()
 }
 
