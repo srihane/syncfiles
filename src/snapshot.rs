@@ -358,7 +358,8 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
             fs::create_dir_all(&target)?;
         } else if e.file_type().is_file() {
             let n = fs::copy(e.path(), &target)?;
-            File::open(&target)?.sync_all()?;
+            // Windows refuse de vider sur disque un fichier ouvert en lecture seule.
+            fs::OpenOptions::new().write(true).open(&target)?.sync_all()?;
             if n != e.metadata()?.len() || fs::metadata(&target)?.len() != n {
                 bail!("copie incomplète de {}", rel.display());
             }
