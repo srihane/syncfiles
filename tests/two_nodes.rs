@@ -255,3 +255,77 @@ async fn reset_folder_resyncs_without_losing_files() {
     assert_eq!(read(&db.join("keep.txt")).as_deref(), Some("garde".as_bytes()));
     assert!(conflict_copies(&da).is_empty() && conflict_copies(&db).is_empty(), "aucune copie de conflit attendue");
 }
+
+/// A prend la main sur B, parcourt ses dossiers et choisit elle-même où B enregistre le partage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_control_chooses_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (aid, bid) = (a.identity.id.clone(), b.identity.id.clone());
+
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("demande d'appairage sur B", || b.snapshot()["pairings"].as_array().unwrap().len() == 1).await;
+    b.respond_pairing(&aid, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(&bid) && b.peers.lock().contains_key(&aid)).await;
+
+    let da = tmp.path().join("A");
+    let parent = tmp.path().join("B-parent");
+    std::fs::create_dir_all(parent.join("Existant")).unwrap();
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::write(da.join("doc.txt"), "à distance").unwrap();
+    let fid = a.add_folder("Test", da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+    a.share_folder(&fid, &bid, ConflictPolicy::KeepBoth).unwrap();
+    wait_for("invitation sur B", || b.snapshot()["invitations"].as_array().unwrap().len() == 1).await;
+
+    // Sans la main, rien n'est possible.
+    assert!(a.remote_browse(&bid, "").await.is_err());
+    assert!(a.remote_accept(&bid, &fid, "/tmp/x").await.is_err());
+
+    // Demande refusée.
+    a.request_control(&bid, None).unwrap();
+    wait_for("demande de prise de main sur B", || b.snapshot()["devices"][0]["control_in"] == "pending").await;
+    b.respond_control(&aid, false).unwrap();
+    wait_for("refus reçu par A", || a.snapshot()["devices"][0]["control_out"] == "none").await;
+
+    // Demande acceptée.
+    a.request_control(&bid, None).unwrap();
+    wait_for("demande de prise de main sur B", || b.snapshot()["devices"][0]["control_in"] == "pending").await;
+    b.respond_control(&aid, true).unwrap();
+    wait_for("A a la main", || a.snapshot()["devices"][0]["control_out"] == "granted").await;
+
+    let listing = a.remote_browse(&bid, parent.to_str().unwrap()).await.unwrap();
+    assert_eq!(listing["dirs"][0]["name"], "Existant");
+
+    let dest = parent.join("Reçu");
+    a.remote_accept(&bid, &fid, dest.to_str().unwrap()).await.unwrap();
+    assert!(b.snapshot()["invitations"].as_array().unwrap().is_empty());
+    wait_for("fichier reçu sur B à l'emplacement choisi par A", || read(&dest.join("doc.txt")).as_deref() == Some("à distance".as_bytes())).await;
+
+    // Pause et reprise à distance.
+    a.remote_set_paused(&bid, &fid, true).await.unwrap();
+    assert_eq!(b.snapshot()["folders"][0]["paused"], true);
+    a.remote_set_paused(&bid, &fid, false).await.unwrap();
+    assert_eq!(b.snapshot()["folders"][0]["paused"], false);
+
+    // B reprend la main : A ne peut plus parcourir ni mettre en pause.
+    b.end_control(&aid);
+    wait_for("fin de prise de main sur A", || a.snapshot()["devices"][0]["control_out"] == "none").await;
+    assert!(a.remote_browse(&bid, "").await.is_err());
+    assert!(a.remote_set_paused(&bid, &fid, true).await.is_err());
+
+    // Code d'accès : un mauvais code est refusé, le bon accorde la main sans confirmation, une seule fois.
+    let (code, _) = b.new_control_code();
+    a.request_control(&bid, Some("000-000".into())).unwrap();
+    wait_for("mauvais code refusé", || a.snapshot()["devices"][0]["control_out"] == "none").await;
+    a.request_control(&bid, Some(code.clone())).unwrap();
+    wait_for("main accordée par code", || a.snapshot()["devices"][0]["control_out"] == "granted").await;
+    assert_eq!(b.snapshot()["devices"][0]["control_in"], "granted");
+    a.end_control(&bid);
+    wait_for("fin côté B", || b.snapshot()["devices"][0]["control_in"] == "none").await;
+    a.request_control(&bid, Some(code)).unwrap();
+    wait_for("code déjà utilisé refusé", || a.snapshot()["devices"][0]["control_out"] == "none").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.snapshot()["devices"][0]["control_out"], "none");
+    assert_eq!(b.snapshot()["devices"][0]["control_in"], "none");
+}

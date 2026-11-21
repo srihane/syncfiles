@@ -69,6 +69,12 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/folders/:id/versions/:version/export", post(export_version))
         .route("/api/devices/pair", post(pair))
         .route("/api/devices/:id", delete(remove_device))
+        .route("/api/devices/:id/control", post(request_control).delete(end_control))
+        .route("/api/devices/:id/control/respond", post(respond_control))
+        .route("/api/devices/:id/browse", get(remote_browse))
+        .route("/api/devices/:id/accept", post(remote_accept))
+        .route("/api/devices/:id/pause", post(remote_pause))
+        .route("/api/control/code", post(control_code))
         .route("/api/pairings/:id", post(respond_pairing))
         .route("/api/invitations/accept", post(accept_invitation))
         .route("/api/invitations/decline", post(decline_invitation))
@@ -142,14 +148,31 @@ struct BrowseQuery {
 }
 
 async fn browse(Query(q): Query<BrowseQuery>) -> ApiResult {
+    Ok(Json(browse_dir(q.path).await?))
+}
+
+/// Sous-dossiers d'un chemin (vide : dossier personnel), avec les disques disponibles.
+/// Sert aussi à la machine qui a la main sur celle-ci.
+pub async fn browse_dir(path: Option<String>) -> anyhow::Result<Value> {
     let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
-    let path = match q.path.filter(|p| !p.trim().is_empty()) {
+    let path = match path.filter(|p| !p.trim().is_empty()) {
         Some(p) if p.starts_with('~') => home.join(p.trim_start_matches('~').trim_start_matches('/')),
         Some(p) => PathBuf::from(p),
         None => home.clone(),
     };
+    // Un dossier pas encore créé (ex. « ~/Photos » proposé par défaut) : on ouvre son parent existant le plus proche.
+    let wanted = path.clone();
+    let mut path = path;
+    let mut rd = loop {
+        match tokio::fs::read_dir(&path).await {
+            Ok(rd) => break rd,
+            Err(_) => match path.parent() {
+                Some(p) if tokio::fs::metadata(&path).await.is_err() => path = p.to_path_buf(),
+                _ => anyhow::bail!("Impossible d'ouvrir {}", wanted.display()),
+            },
+        }
+    };
     let mut dirs = Vec::new();
-    let mut rd = tokio::fs::read_dir(&path).await.map_err(|_| anyhow::anyhow!("Impossible d'ouvrir {}", path.display()))?;
     while let Ok(Some(e)) = rd.next_entry().await {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
@@ -161,7 +184,7 @@ async fn browse(Query(q): Query<BrowseQuery>) -> ApiResult {
     }
     dirs.sort_by_key(|d| d["name"].as_str().unwrap_or("").to_lowercase());
     let drives = tokio::task::spawn_blocking(drives).await.unwrap_or_default();
-    Ok(Json(json!({ "path": path, "parent": path.parent(), "home": home, "dirs": dirs, "drives": drives })))
+    Ok(json!({ "path": path, "parent": path.parent(), "home": home, "dirs": dirs, "drives": drives }))
 }
 
 /// Disques et volumes où l'on peut choisir un dossier, en plus du disque système.
@@ -337,6 +360,58 @@ async fn pair(State(app): AppState, Json(b): Json<PairBody>) -> ApiResult {
 
 async fn remove_device(State(app): AppState, Path(id): Path<String>) -> ApiResult {
     app.remove_device(&id);
+    ok()
+}
+
+#[derive(Deserialize, Default)]
+struct ControlBody {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+async fn request_control(State(app): AppState, Path(id): Path<String>, b: Option<Json<ControlBody>>) -> ApiResult {
+    app.request_control(&id, b.unwrap_or_default().0.code)?;
+    ok()
+}
+
+async fn control_code(State(app): AppState) -> ApiResult {
+    let (code, expires) = app.new_control_code();
+    Ok(Json(json!({ "code": code, "expires": expires })))
+}
+
+#[derive(Deserialize)]
+struct RemotePauseBody {
+    folder_id: String,
+    paused: bool,
+}
+
+async fn remote_pause(State(app): AppState, Path(id): Path<String>, Json(b): Json<RemotePauseBody>) -> ApiResult {
+    app.remote_set_paused(&id, &b.folder_id, b.paused).await?;
+    ok()
+}
+
+async fn end_control(State(app): AppState, Path(id): Path<String>) -> ApiResult {
+    app.end_control(&id);
+    ok()
+}
+
+async fn respond_control(State(app): AppState, Path(id): Path<String>, Json(b): Json<RespondBody>) -> ApiResult {
+    app.respond_control(&id, b.accept)?;
+    ok()
+}
+
+async fn remote_browse(State(app): AppState, Path(id): Path<String>, Query(q): Query<BrowseQuery>) -> ApiResult {
+    Ok(Json(app.remote_browse(&id, &q.path.unwrap_or_default()).await?))
+}
+
+#[derive(Deserialize)]
+struct RemoteAcceptBody {
+    folder_id: String,
+    path: String,
+}
+
+async fn remote_accept(State(app): AppState, Path(id): Path<String>, Json(b): Json<RemoteAcceptBody>) -> ApiResult {
+    app.remote_accept(&id, &b.folder_id, &b.path).await?;
     ok()
 }
 

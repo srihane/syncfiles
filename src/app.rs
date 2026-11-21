@@ -126,11 +126,16 @@ impl Peer {
     }
 
     pub async fn request(&self, folder_id: &str, path: &str, offset: u64, size: u32) -> Result<Vec<u8>> {
+        self.call(|id| Msg::Request { id, folder_id: folder_id.into(), path: path.into(), offset, size }, 60).await
+    }
+
+    /// Envoie une requête numérotée et attend la `Response` correspondante.
+    pub async fn call(&self, build: impl FnOnce(u64) -> Msg, secs: u64) -> Result<Vec<u8>> {
         let id = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, tx);
-        self.send(Msg::Request { id, folder_id: folder_id.into(), path: path.into(), offset, size });
-        match tokio::time::timeout(Duration::from_secs(60), rx).await {
+        self.send(build(id));
+        match tokio::time::timeout(Duration::from_secs(secs), rx).await {
             Ok(Ok(Ok(data))) => Ok(data),
             Ok(Ok(Err(e))) => bail!(e),
             _ => {
@@ -154,6 +159,12 @@ pub struct App {
     dialing: Mutex<HashSet<String>>,
     /// Machines associées qui ne nous reconnaissent plus : il faut redemander l'association.
     forgotten: Mutex<HashSet<String>>,
+    /// Prise de main reçue : machine → accordée (false : demande en attente de réponse).
+    control_in: Mutex<HashMap<String, bool>>,
+    /// Prise de main demandée : machine → accordée (false : en attente de l'autre machine).
+    control_out: Mutex<HashMap<String, bool>>,
+    /// Codes d'accès à usage unique (chiffres seuls → expiration) et erreurs de saisie depuis le dernier code.
+    control_codes: Mutex<(HashMap<String, i64>, u32)>,
     pub dial_now: Notify,
     /// Relance tout de suite la recherche des machines du réseau local.
     pub rediscover: Notify,
@@ -165,6 +176,9 @@ pub struct App {
     ui_port: AtomicU16,
     conn_seq: AtomicU64,
 }
+
+/// Durée de validité d'un code de prise de main.
+const CONTROL_CODE_SECS: i64 = 600;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -247,6 +261,9 @@ impl App {
             discovered: Default::default(),
             pairings: Default::default(),
             invitations: Default::default(),
+            control_in: Default::default(),
+            control_out: Default::default(),
+            control_codes: Default::default(),
             folders: Default::default(),
             activity: Default::default(),
             dialing: Default::default(),
@@ -405,6 +422,8 @@ impl App {
         self.save_config();
         self.invitations.lock().retain(|i| i.device_id != id);
         self.forgotten.lock().remove(id);
+        self.control_in.lock().remove(id);
+        self.control_out.lock().remove(id);
         for f in self.folders.lock().values() {
             f.remote.lock().remove(id);
             f.conflicts.lock().retain(|c| c.peer_id != id);
@@ -554,7 +573,13 @@ impl App {
         if peers.get(&peer.id).is_some_and(|p| p.conn == peer.conn) {
             peers.remove(&peer.id);
         }
+        let gone = !peers.contains_key(&peer.id);
         drop(peers);
+        // La prise de main ne survit pas à la connexion : il faudra la redemander.
+        if gone {
+            self.control_in.lock().remove(&peer.id);
+            self.control_out.lock().remove(&peer.id);
+        }
         for (_, tx) in peer.pending.lock().drain() {
             let _ = tx.send(Err("connexion perdue".into()));
         }
@@ -781,7 +806,218 @@ impl App {
                     });
                 }
             }
+            Msg::ControlRequest { code: Some(code) } => {
+                let granted = self.use_control_code(&code);
+                if granted {
+                    self.control_in.lock().insert(peer.id.clone(), true);
+                    self.log_activity("", "", "Prise de main accordée par code", &peer.name);
+                } else {
+                    warn!("{} : code de prise de main incorrect ou expiré", peer.name);
+                    self.log_activity("", "", "Code de prise de main refusé", &peer.name);
+                }
+                peer.send(Msg::ControlReply { granted });
+            }
+            Msg::ControlRequest { code: None } => {
+                let mut c = self.control_in.lock();
+                if c.get(&peer.id) == Some(&true) {
+                    drop(c);
+                    peer.send(Msg::ControlReply { granted: true });
+                } else {
+                    c.insert(peer.id.clone(), false);
+                    drop(c);
+                    info!("{} demande à prendre la main", peer.name);
+                    self.emit();
+                }
+            }
+            Msg::ControlReply { granted } => {
+                let mut c = self.control_out.lock();
+                if !c.contains_key(&peer.id) {
+                    return;
+                }
+                if granted {
+                    c.insert(peer.id.clone(), true);
+                } else {
+                    c.remove(&peer.id);
+                }
+                drop(c);
+                self.log_activity("", "", if granted { "Prise de main acceptée" } else { "Prise de main refusée" }, &peer.name);
+            }
+            Msg::ControlEnd => {
+                let had_in = self.control_in.lock().remove(&peer.id) == Some(true);
+                let had_out = self.control_out.lock().remove(&peer.id) == Some(true);
+                if had_in || had_out {
+                    self.log_activity("", "", "Prise de main terminée", &peer.name);
+                } else {
+                    self.emit();
+                }
+            }
+            Msg::Browse { id, path } => {
+                let app = self.clone();
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        app.check_controlled_by(&peer.id)?;
+                        let v = crate::web::browse_dir(Some(path)).await?;
+                        Ok::<_, anyhow::Error>(serde_json::to_vec(&v)?)
+                    }
+                    .await;
+                    let (data, error) = match res {
+                        Ok(d) => (d, None),
+                        Err(e) => (vec![], Some(e.to_string())),
+                    };
+                    peer.send(Msg::Response { id, data, error });
+                });
+            }
+            Msg::RemotePause { id, folder_id, paused } => {
+                let app = self.clone();
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let res = (|| {
+                        app.check_controlled_by(&peer.id)?;
+                        let cfg = app.folder_cfg(&folder_id).filter(|f| f.link(&peer.id).is_some());
+                        let cfg = cfg.ok_or_else(|| anyhow!("Ce dossier n'est pas partagé avec votre machine"))?;
+                        app.update_folder(&folder_id, None, Some(paused), None)?;
+                        app.log_activity(&cfg.label, "", if paused { "Mis en pause à distance" } else { "Repris à distance" }, &peer.name);
+                        Ok::<_, anyhow::Error>(())
+                    })();
+                    peer.send(Msg::Response { id, data: vec![], error: res.err().map(|e| e.to_string()) });
+                });
+            }
+            Msg::RemoteAccept { id, folder_id, path } => {
+                let app = self.clone();
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        app.check_controlled_by(&peer.id)?;
+                        app.accept_invitation(&peer.id, &folder_id, &path, None).await?;
+                        let label = app.folder_cfg(&folder_id).map(|f| f.label).unwrap_or_default();
+                        app.log_activity(&label, "", "Emplacement choisi à distance", &peer.name);
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    peer.send(Msg::Response { id, data: vec![], error: res.err().map(|e| e.to_string()) });
+                });
+            }
         }
+    }
+
+    // --- Prise de main -------------------------------------------------------
+
+    fn check_controlled_by(&self, peer_id: &str) -> Result<()> {
+        if self.control_in.lock().get(peer_id) != Some(&true) {
+            bail!("Prise de main non autorisée : demandez-la d'abord à cette machine");
+        }
+        Ok(())
+    }
+
+    fn online_peer(&self, id: &str) -> Result<Arc<Peer>> {
+        self.peer(id).ok_or_else(|| anyhow!("{} est hors ligne", self.device_name(id)))
+    }
+
+    /// Crée un code d'accès à usage unique, valable 10 minutes : la machine qui le saisit obtient la main
+    /// sans confirmation. Pratique sur un serveur sans personne devant.
+    pub fn new_control_code(&self) -> (String, i64) {
+        use rand::Rng;
+        let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
+        let expires = now() + CONTROL_CODE_SECS;
+        let mut c = self.control_codes.lock();
+        c.0.retain(|_, exp| *exp > now());
+        c.0.insert(code.clone(), expires);
+        c.1 = 0;
+        drop(c);
+        info!("code de prise de main créé (valable {} min)", CONTROL_CODE_SECS / 60);
+        (format!("{}-{}", &code[..3], &code[3..]), expires)
+    }
+
+    /// Consomme un code d'accès. Après 5 erreurs, tous les codes en cours sont annulés.
+    fn use_control_code(&self, code: &str) -> bool {
+        let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+        let mut c = self.control_codes.lock();
+        c.0.retain(|_, exp| *exp > now());
+        if c.0.remove(&digits).is_some() {
+            return true;
+        }
+        c.1 += 1;
+        if c.1 >= 5 {
+            c.0.clear();
+        }
+        false
+    }
+
+    /// Demande à prendre la main sur une machine associée et en ligne, avec un code d'accès éventuel.
+    pub fn request_control(&self, id: &str, code: Option<String>) -> Result<()> {
+        let p = self.online_peer(id)?;
+        self.control_out.lock().insert(id.to_string(), false);
+        let code = code.filter(|c| !c.trim().is_empty());
+        p.send(Msg::ControlRequest { code });
+        self.emit();
+        Ok(())
+    }
+
+    /// Accepte ou refuse la demande de prise de main d'une machine.
+    pub fn respond_control(&self, id: &str, accept: bool) -> Result<()> {
+        {
+            let mut c = self.control_in.lock();
+            if c.get(id) != Some(&false) {
+                bail!("Demande introuvable ou expirée");
+            }
+            if accept {
+                c.insert(id.to_string(), true);
+            } else {
+                c.remove(id);
+            }
+        }
+        if let Some(p) = self.peer(id) {
+            p.send(Msg::ControlReply { granted: accept });
+        }
+        let name = self.device_name(id);
+        if accept {
+            self.log_activity("", "", "Prise de main accordée", &name);
+        } else {
+            self.emit();
+        }
+        Ok(())
+    }
+
+    /// Met fin à la prise de main dans les deux sens (ou annule une demande en attente).
+    pub fn end_control(&self, id: &str) {
+        let had = self.control_in.lock().remove(id).is_some() | self.control_out.lock().remove(id).is_some();
+        if let Some(p) = self.peer(id) {
+            p.send(Msg::ControlEnd);
+        }
+        if had {
+            self.log_activity("", "", "Prise de main terminée", &self.device_name(id));
+        }
+    }
+
+    fn controlled_peer(&self, id: &str) -> Result<Arc<Peer>> {
+        if self.control_out.lock().get(id) != Some(&true) {
+            bail!("Prenez d'abord la main sur {}", self.device_name(id));
+        }
+        self.online_peer(id)
+    }
+
+    /// Parcourt les dossiers d'une machine sur laquelle on a la main.
+    pub async fn remote_browse(&self, id: &str, path: &str) -> Result<Value> {
+        let p = self.controlled_peer(id)?;
+        let data = p.call(|rid| Msg::Browse { id: rid, path: path.into() }, 30).await?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    /// Met en pause ou relance un dossier partagé sur une machine dont on a la main.
+    pub async fn remote_set_paused(&self, id: &str, folder_id: &str, paused: bool) -> Result<()> {
+        let p = self.controlled_peer(id)?;
+        p.call(|rid| Msg::RemotePause { id: rid, folder_id: folder_id.into(), paused }, 30).await?;
+        let label = self.folder_cfg(folder_id).map(|f| f.label).unwrap_or_default();
+        self.log_activity(&label, "", if paused { "Mis en pause sur l'autre machine" } else { "Repris sur l'autre machine" }, &p.name);
+        Ok(())
+    }
+
+    /// Choisit, sur une machine dont on a la main, où elle enregistre un dossier qu'on lui partage.
+    pub async fn remote_accept(&self, id: &str, folder_id: &str, path: &str) -> Result<()> {
+        let p = self.controlled_peer(id)?;
+        p.call(|rid| Msg::RemoteAccept { id: rid, folder_id: folder_id.into(), path: path.into() }, 60).await?;
+        Ok(())
     }
 
     async fn read_block(&self, peer_id: &str, folder_id: &str, path: &str, offset: u64, size: u32) -> Result<Vec<u8>> {
@@ -1573,6 +1809,13 @@ impl App {
         let config = self.config.lock().clone();
         let online: HashSet<String> = self.peers.lock().keys().cloned().collect();
         let forgotten = self.forgotten.lock().clone();
+        let control_in = self.control_in.lock().clone();
+        let control_out = self.control_out.lock().clone();
+        let control = |m: &HashMap<String, bool>, id: &str| match m.get(id) {
+            Some(true) => "granted",
+            Some(false) => "pending",
+            None => "none",
+        };
         let folders_rt = self.folders.lock().clone();
 
         let folders: Vec<Value> = config
@@ -1610,7 +1853,8 @@ impl App {
             .iter()
             .map(|d| {
                 let addr = self.peers.lock().get(&d.id).map(|p| p.addr.to_string()).or_else(|| d.addresses.first().cloned());
-                json!({ "id": d.id, "name": d.name, "online": online.contains(&d.id), "address": addr, "forgotten": forgotten.contains(&d.id) })
+                json!({ "id": d.id, "name": d.name, "online": online.contains(&d.id), "address": addr, "forgotten": forgotten.contains(&d.id),
+                    "control_out": control(&control_out, &d.id), "control_in": control(&control_in, &d.id) })
             })
             .collect();
 

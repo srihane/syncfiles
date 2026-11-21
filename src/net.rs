@@ -46,6 +46,18 @@ pub enum Msg {
         data: Vec<u8>,
         error: Option<String>,
     },
+    // Prise de main : une machine demande à choisir des emplacements à la place de l'autre.
+    // Ajoutés en fin d'énumération pour ne pas décaler les messages existants.
+    /// `code` : code d'accès créé sur l'autre machine (`syncfiles control code`) ; accorde la main sans confirmation.
+    ControlRequest { code: Option<String> },
+    ControlReply { granted: bool },
+    ControlEnd,
+    /// Liste les sous-dossiers d'un chemin de la machine contrôlée (réponse : `Response`, JSON).
+    Browse { id: u64, path: String },
+    /// Accepte, sur la machine contrôlée, une invitation de la machine qui contrôle (réponse : `Response`).
+    RemoteAccept { id: u64, folder_id: String, path: String },
+    /// Met en pause ou relance, sur la machine contrôlée, un dossier partagé avec la machine qui contrôle.
+    RemotePause { id: u64, folder_id: String, paused: bool },
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> {

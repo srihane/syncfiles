@@ -25,6 +25,7 @@ const I = {
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
   power: svg('<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>'),
   history: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>'),
+  hand: svg('<path d="M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"/>'),
   radar: svg('<path d="M5 12a7 7 0 0 1 14 0M8.5 12a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="12" r="1"/><path d="M12 13v7"/>'),
 };
 
@@ -191,6 +192,25 @@ function renderRequests() {
         <span class="code">${esc(p.code)}</span></div>`);
     }
   }
+  for (const d of S.devices) {
+    const id = `data-id="${esc(d.id)}"`;
+    if (d.control_in === "pending") {
+      out.push(`<div class="request">
+        <div class="r-icon">${I.hand}</div>
+        <div class="grow"><div class="r-title">« ${esc(d.name)} » demande à prendre la main sur cette machine</div>
+          <div class="r-sub">Elle pourra parcourir vos dossiers et choisir où enregistrer ceux qu'elle vous partage. Elle ne pourra ni lire ni modifier vos fichiers.</div></div>
+        <div class="actions">
+          <button class="btn" data-action="control-respond" ${id} data-accept="0">Refuser</button>
+          <button class="btn primary" data-action="control-respond" ${id} data-accept="1">Accepter</button>
+        </div></div>`);
+    } else if (d.control_in === "granted") {
+      out.push(`<div class="request">
+        <div class="r-icon">${I.hand}</div>
+        <div class="grow"><div class="r-title">« ${esc(d.name)} » a la main sur cette machine</div>
+          <div class="r-sub">Elle peut choisir où enregistrer les dossiers qu'elle vous partage. Cela s'arrête aussi à la déconnexion.</div></div>
+        <div class="actions"><button class="btn" data-action="control-end" ${id}>Reprendre la main</button></div></div>`);
+    }
+  }
   for (const inv of S.invitations) {
     out.push(`<div class="request">
       <div class="r-icon">${I.share}</div>
@@ -249,6 +269,8 @@ function folderState(f) {
   return ["ok", "À jour", size];
 }
 
+const hasControl = (deviceId) => S.devices.some((d) => d.id === deviceId && d.control_out === "granted" && d.online);
+
 function renderFolders() {
   const v = $("#view");
   if (!S.folders.length) {
@@ -262,7 +284,10 @@ function renderFolders() {
   }
   const cards = S.folders.map((f) => {
     const [cls, title, meta, pct] = folderState(f);
-    const links = f.links.map((l) => `<span class="chip" title="${esc(l.accepted ? "En cas de conflit : " + policyName(l.policy) : "Invitation en attente")}">
+    const links = f.links.map((l) => !l.accepted && hasControl(l.device_id)
+      ? `<button class="chip on" data-action="remote-accept" data-folder="${f.id}" data-device="${esc(l.device_id)}" title="Vous avez la main sur cette machine">
+          <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${I.hand} choisir l'emplacement…</span></button>`
+      : `<span class="chip" title="${esc(l.accepted ? "En cas de conflit : " + policyName(l.policy) : "Invitation en attente")}">
         <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${l.accepted ? esc(policyName(l.policy)) : "invitée"}</span></span>`).join("");
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
@@ -272,6 +297,9 @@ function renderFolders() {
         <button data-action="rescan" data-id="${f.id}">${I.refresh} Analyser maintenant</button>
         <button data-action="reset-folder" data-id="${f.id}">${I.refresh} Réinitialiser la synchro</button>
         <button data-action="pause" data-id="${f.id}">${f.paused ? I.play + " Reprendre" : I.pause + " Mettre en pause"}</button>
+        ${f.links.filter((l) => l.accepted && hasControl(l.device_id)).map((l) => `
+        <button data-action="remote-pause" data-folder="${f.id}" data-device="${esc(l.device_id)}" data-paused="1">${I.pause} Mettre en pause sur « ${esc(l.name)} »</button>
+        <button data-action="remote-pause" data-folder="${f.id}" data-device="${esc(l.device_id)}" data-paused="0">${I.play} Reprendre sur « ${esc(l.name)} »</button>`).join("")}
         <button data-action="rename-folder" data-id="${f.id}">${I.edit} Renommer</button>
         <hr><button class="danger" data-action="remove-folder" data-id="${f.id}">${I.trash} Arrêter la synchro</button>
       </div>` : "";
@@ -293,13 +321,22 @@ function renderFolders() {
     <div class="grid">${cards.join("")}</div>`;
 }
 
+/** Bouton « Prendre la main » d'une machine, selon l'état de la demande. */
+function controlButton(d) {
+  const id = `data-id="${esc(d.id)}"`;
+  if (d.control_out === "granted") return `<span class="chip on">${I.hand} Vous avez la main</span><button class="btn" data-action="control-end" ${id}>Rendre la main</button>`;
+  if (d.control_out === "pending") return `<span class="chip"><span class="spinner"></span> En attente de réponse…</span><button class="btn ghost" data-action="control-end" ${id}>Annuler</button>`;
+  if (!d.online) return "";
+  return `<button class="btn" data-action="control-request" ${id} title="Choisir vous-même où cette machine enregistre les dossiers que vous lui partagez">${I.hand} Prendre la main</button>`;
+}
+
 function renderDevices() {
   const mine = S.devices.length
     ? S.devices.map((d) => `<div class="row">
         <div class="avatar">${I.laptop}<span class="dot ${d.online ? "on" : ""}"></span></div>
         <div class="grow"><div class="title">${esc(d.name)}</div>
           <div class="sub">${d.forgotten ? "Ne reconnaît plus cette machine — associez-les à nouveau" : d.online ? "En ligne" : "Hors ligne"}${d.address ? " · " + esc(d.address) : ""}</div></div>
-        ${d.forgotten ? `<button class="btn primary" data-action="pair" data-id="${esc(d.id)}">${I.link} Réassocier</button>` : ""}
+        ${d.forgotten ? `<button class="btn primary" data-action="pair" data-id="${esc(d.id)}">${I.link} Réassocier</button>` : controlButton(d)}
         <button class="btn ghost danger" data-action="remove-device" data-id="${esc(d.id)}">Retirer</button>
       </div>`).join("")
     : `<div class="list-empty">Aucune machine associée pour l'instant. Lancez SyncFiles sur une autre machine du même réseau : elle apparaîtra ci-dessous.</div>`;
@@ -314,7 +351,8 @@ function renderDevices() {
 
   $("#view").innerHTML = `
     <div class="section-head"><div><h2>Vos machines</h2><p>Les machines associées peuvent échanger des dossiers avec celle-ci, de façon chiffrée.</p></div>
-      <button class="btn" data-action="pair-ip">${I.plus} Associer manuellement</button></div>
+      <div class="actions"><button class="btn" data-action="control-code" title="Permet à une autre machine de prendre la main ici sans confirmation">${I.hand} Code d'accès</button>
+      <button class="btn" data-action="pair-ip">${I.plus} Associer manuellement</button></div></div>
     <div class="list">${mine}</div>
     <h3 class="sub">À proximité</h3>
     <div class="list">${near}</div>`;
@@ -385,10 +423,12 @@ function bindOptions(root) {
 }
 
 /** Sélecteur de dossier (côté serveur, puisque le navigateur ne donne pas les chemins). */
-function pickFolder(start) {
+function pickFolder(start, deviceId) {
+  const dev = deviceId && S.devices.find((d) => d.id === deviceId);
+  const url = deviceId ? `/api/devices/${encodeURIComponent(deviceId)}/browse?path=` : "/api/browse?path=";
   return new Promise((resolve) => {
     let current = start || "";
-    const m = modal(`${head("Choisir un dossier")}
+    const m = modal(`${head(dev ? `Choisir un dossier sur « ${esc(dev.name)} »` : "Choisir un dossier", dev ? "Vous parcourez les dossiers de l'autre machine." : "")}
       <div class="modal-body"><div class="picker">
         <div class="picker-path"><button class="icon-btn" data-up title="Dossier parent">${I.up}</button>
           <button class="icon-btn" data-home title="Dossier personnel">${I.home}</button><code></code></div>
@@ -401,7 +441,7 @@ function pickFolder(start) {
     let parent = null;
     const load = async (p) => {
       try {
-        const d = await api("GET", "/api/browse?path=" + encodeURIComponent(p || ""));
+        const d = await api("GET", url + encodeURIComponent(p || ""));
         current = d.path; parent = d.parent;
         $("code", m.el).textContent = "‎" + d.path;
         $("[data-up]", m.el).disabled = !parent;
@@ -566,7 +606,10 @@ function shareDialog(folderId) {
     } else if (e.target.closest("[data-share]")) {
       const device_id = $("[data-device]", m.el).value;
       const policy = m.el.querySelector("input[name=policy]:checked").value;
-      if (await run(() => api("POST", `/api/folders/${folderId}/share`, { device_id, policy }), "Invitation envoyée")) m.close();
+      if (await run(() => api("POST", `/api/folders/${folderId}/share`, { device_id, policy }), "Invitation envoyée")) {
+        m.close();
+        if (hasControl(device_id)) remoteAcceptDialog(folderId, device_id);
+      }
     }
   });
 }
@@ -609,6 +652,60 @@ function acceptInvitation(deviceId, folderId) {
       const snapshot_dir = existing ? "" : $("[data-snapdir]", m.el).value.trim();
       const policy = m.el.querySelector("input[name=policy]:checked").value;
       if (await run(() => api("POST", "/api/invitations/accept", { device_id: deviceId, folder_id: folderId, path, policy, snapshot_dir }), "Dossier ajouté")) m.close();
+    }
+  });
+}
+
+function controlRequestDialog(deviceId) {
+  const dev = S.devices.find((d) => d.id === deviceId);
+  if (!dev) return;
+  const m = modal(`${head(`Prendre la main sur « ${esc(dev.name)} »`, "Vous pourrez choisir où elle enregistre les dossiers que vous lui partagez, et les mettre en pause ou les relancer.")}
+    <div class="modal-body">
+      <div class="field"><label>Code d'accès <span style="font-weight:400;color:var(--muted)">(optionnel)</span></label>
+        <input class="input" data-code placeholder="ex. 482-913" inputmode="numeric" autocomplete="off">
+        <span class="hint">Avec un code créé sur l'autre machine (Machines → « Code d'accès », ou <code>syncfiles control code</code>), la main est accordée tout de suite. Sans code, quelqu'un doit accepter la demande là-bas.</span></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-send>Demander</button></div>`);
+  $("[data-code]", m.el).focus();
+  $("[data-send]", m.el).addEventListener("click", async () => {
+    const code = $("[data-code]", m.el).value.trim();
+    if (await run(() => api("POST", `/api/devices/${encodeURIComponent(deviceId)}/control`, { code: code || null }),
+      code ? "Code envoyé" : "Demande envoyée — acceptez-la sur l'autre machine")) m.close();
+  });
+}
+
+async function controlCodeDialog() {
+  let r;
+  try { r = await api("POST", "/api/control/code"); } catch (e) { return toast(e.message, true); }
+  const until = new Date(r.expires * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  modal(`${head("Code d'accès à cette machine", "À donner à la personne qui doit prendre la main sur cette machine.")}
+    <div class="modal-body" style="text-align:center">
+      <div class="code" style="font-size:32px;padding:14px 22px;display:inline-block">${esc(r.code)}</div>
+      <p class="hint" style="margin-top:14px">Valable une seule fois, jusqu'à ${until}. Elle le saisit dans « Prendre la main », ou :<br>
+        <code>syncfiles control request "${esc(S.me.name)}" --code ${esc(r.code)}</code></p>
+    </div>
+    <div class="modal-foot"><button class="btn primary" data-close>Fermer</button></div>`);
+}
+
+/** Choisit, sur une machine dont on a la main, où elle enregistre le dossier partagé. */
+function remoteAcceptDialog(folderId, deviceId) {
+  const f = S.folders.find((x) => x.id === folderId);
+  const dev = S.devices.find((d) => d.id === deviceId);
+  if (!f || !dev) return;
+  const m = modal(`${head(`Où enregistrer « ${esc(f.label)} » sur « ${esc(dev.name)} » ?`, "Vous avez la main sur cette machine : l'invitation y sera acceptée à cet emplacement.")}
+    <div class="modal-body">
+      <div class="field"><label>Dossier sur « ${esc(dev.name)} »</label>
+        <div class="input-row"><input class="input" data-path value="~/${esc(f.label)}"><button class="btn" data-browse>Parcourir…</button></div>
+        <span class="hint">« ~ » désigne le dossier personnel de l'autre machine. Si le dossier contient déjà des fichiers, ils seront fusionnés.</span></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-accept>Enregistrer là-bas</button></div>`);
+  m.el.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-browse]")) {
+      const p = await pickFolder($("[data-path]", m.el).value, deviceId);
+      if (p) $("[data-path]", m.el).value = p;
+    } else if (e.target.closest("[data-accept]")) {
+      const path = $("[data-path]", m.el).value.trim();
+      if (await run(() => api("POST", `/api/devices/${encodeURIComponent(deviceId)}/accept`, { folder_id: folderId, path }), `Dossier ajouté sur « ${dev.name} »`)) m.close();
     }
   });
 }
@@ -944,6 +1041,13 @@ const actions = {
     confirmDialog(`Retirer « ${esc(dev.name)} » ?`, "Elle ne pourra plus synchroniser avec cette machine. Aucun fichier n'est supprimé.", "Retirer",
       () => run(() => api("DELETE", `/api/devices/${encodeURIComponent(d.id)}`), "Machine retirée"));
   },
+  "control-request": (d) => controlRequestDialog(d.id),
+  "control-code": () => controlCodeDialog(),
+  "remote-pause": (d) => run(() => api("POST", `/api/devices/${encodeURIComponent(d.device)}/pause`, { folder_id: d.folder, paused: d.paused === "1" }),
+    d.paused === "1" ? "Mis en pause sur l'autre machine" : "Repris sur l'autre machine"),
+  "control-respond": (d) => run(() => api("POST", `/api/devices/${encodeURIComponent(d.id)}/control/respond`, { accept: d.accept === "1" }), d.accept === "1" ? "Prise de main accordée" : null),
+  "control-end": (d) => run(() => api("DELETE", `/api/devices/${encodeURIComponent(d.id)}/control`)),
+  "remote-accept": (d) => remoteAcceptDialog(d.folder, d.device),
   "inv-accept": (d) => acceptInvitation(d.device, d.folder),
   "inv-decline": (d) => run(() => api("POST", "/api/invitations/decline", { device_id: d.device, folder_id: d.folder })),
   resolve: (d) => run(() => api("POST", "/api/conflicts/resolve", { folder_id: d.folder, path: d.path, choice: d.choice }), "Conflit résolu"),

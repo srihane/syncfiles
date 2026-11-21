@@ -82,6 +82,187 @@ enum Cmd {
     },
     /// Lance SyncFiles au premier plan (journaux dans le terminal, Ctrl+C pour arrêter)
     Run,
+    /// Machines : lister, associer, accepter une association, retirer
+    #[command(subcommand)]
+    Device(DeviceCmd),
+    /// Dossiers : lister, ajouter, partager, arrêter
+    #[command(subcommand)]
+    Folder(FolderCmd),
+    /// Invitations reçues : lister, accepter à un emplacement, refuser
+    #[command(subcommand)]
+    Invite(InviteCmd),
+    /// Prise de main : piloter une autre machine (emplacements, pause, reprise)
+    #[command(subcommand)]
+    Control(ControlCmd),
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// Machines associées, machines à proximité et demandes en attente
+    List,
+    /// Demande l'association à une machine (nom, identifiant ou adresse IP[:port]) et attend l'acceptation
+    Pair {
+        machine: String,
+        /// Ne pas attendre que l'autre machine accepte
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Accepte la demande d'association d'une machine (après vérification du code)
+    Accept {
+        machine: String,
+        /// Code affiché sur l'autre machine : l'acceptation échoue s'il ne correspond pas
+        #[arg(long)]
+        code: Option<String>,
+        /// Accepter sans demander de confirmation
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Refuse la demande d'association d'une machine
+    Refuse { machine: String },
+    /// Retire une machine associée (aucun fichier n'est supprimé)
+    Remove { machine: String },
+}
+
+#[derive(Subcommand)]
+enum FolderCmd {
+    /// Dossiers synchronisés et machines avec lesquelles ils sont partagés
+    List,
+    /// Ajoute un dossier à synchroniser (créé s'il n'existe pas)
+    Add {
+        /// Chemin du dossier sur cette machine
+        chemin: String,
+        /// Nom affiché (par défaut : nom du dossier)
+        #[arg(long)]
+        name: Option<String>,
+        /// Machine avec laquelle le partager (répétable)
+        #[arg(long = "share", value_name = "MACHINE")]
+        share: Vec<String>,
+        /// Règle en cas de conflit pour ces partages
+        #[arg(long, value_enum, default_value_t = Policy::KeepBoth)]
+        policy: Policy,
+        /// Emplacement des points de restauration (par défaut : avec la configuration)
+        #[arg(long, value_name = "DOSSIER")]
+        versions_dir: Option<String>,
+    },
+    /// Partage un dossier avec une machine, ou change la règle de conflit d'un partage existant
+    Share {
+        dossier: String,
+        machine: String,
+        #[arg(long, value_enum, default_value_t = Policy::KeepBoth)]
+        policy: Policy,
+        /// Avec la main sur cette machine : y accepte aussitôt le partage à ce chemin (chemin de l'autre machine)
+        #[arg(long, value_name = "CHEMIN")]
+        place: Option<String>,
+    },
+    /// Arrête le partage d'un dossier avec une machine
+    Unshare { dossier: String, machine: String },
+    /// Arrête la synchro d'un dossier (les fichiers restent sur le disque)
+    Remove { dossier: String },
+}
+
+#[derive(Subcommand)]
+enum InviteCmd {
+    /// Invitations reçues en attente
+    List,
+    /// Accepte une invitation et choisit où enregistrer le dossier sur cette machine
+    Accept {
+        /// Nom (ou identifiant) du dossier partagé
+        dossier: String,
+        /// Où l'enregistrer (par défaut : ~/<nom du dossier>)
+        #[arg(long)]
+        path: Option<String>,
+        /// Machine qui partage (utile si deux machines partagent un dossier du même nom)
+        #[arg(long, value_name = "MACHINE")]
+        from: Option<String>,
+        /// Règle en cas de conflit (par défaut : celle proposée)
+        #[arg(long, value_enum)]
+        policy: Option<Policy>,
+    },
+    /// Refuse une invitation
+    Refuse {
+        dossier: String,
+        #[arg(long, value_name = "MACHINE")]
+        from: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControlCmd {
+    /// Sur la machine à piloter : crée un code d'accès à usage unique (10 minutes)
+    Code,
+    /// Demande à prendre la main sur une machine (avec un code : accordé sans confirmation)
+    Request {
+        machine: String,
+        /// Code créé sur l'autre machine avec « syncfiles control code »
+        #[arg(long)]
+        code: Option<String>,
+        /// Ne pas attendre la réponse
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Sur la machine pilotée : accepte la demande de prise de main d'une machine
+    Accept { machine: String },
+    /// Sur la machine pilotée : refuse la demande de prise de main d'une machine
+    Refuse { machine: String },
+    /// Met fin à la prise de main (des deux côtés), ou annule une demande en attente
+    End { machine: String },
+    /// Prises de main en cours et demandes en attente
+    Status,
+    /// Liste les dossiers d'une machine dont vous avez la main (par défaut : son dossier personnel)
+    Browse {
+        machine: String,
+        /// Chemin sur l'autre machine (« ~ » = son dossier personnel : mettez-le entre guillemets)
+        chemin: Option<String>,
+    },
+    /// Choisit où l'autre machine enregistre un dossier que vous lui partagez (accepte l'invitation là-bas)
+    Place {
+        machine: String,
+        /// Votre dossier partagé avec elle (nom, identifiant ou chemin)
+        dossier: String,
+        /// Chemin sur l'autre machine
+        chemin: String,
+    },
+    /// Met en pause, sur l'autre machine, un dossier partagé avec vous
+    Pause { machine: String, dossier: String },
+    /// Relance, sur l'autre machine, un dossier partagé avec vous
+    Resume { machine: String, dossier: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Policy {
+    /// Garder les deux versions (la perdante est renommée « sync-conflict »)
+    KeepBoth,
+    /// La plus récente gagne
+    Newest,
+    /// Cette machine gagne
+    PreferLocal,
+    /// L'autre machine gagne
+    PreferRemote,
+    /// Me demander (dans l'interface)
+    Ask,
+}
+
+impl Policy {
+    fn api(self) -> &'static str {
+        match self {
+            Policy::KeepBoth => "keep_both",
+            Policy::Newest => "newest",
+            Policy::PreferLocal => "prefer_local",
+            Policy::PreferRemote => "prefer_remote",
+            Policy::Ask => "ask",
+        }
+    }
+}
+
+fn policy_label(p: &str) -> &'static str {
+    match p {
+        "keep_both" => "garder les deux",
+        "newest" => "la plus récente gagne",
+        "prefer_local" => "cette machine gagne",
+        "prefer_remote" => "l'autre machine gagne",
+        "ask" => "me demander",
+        _ => "?",
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -111,8 +292,34 @@ impl Cli {
     }
 }
 
+/// En release, l'exécutable Windows n'a pas de console (pour tourner en arrière-plan sans fenêtre) :
+/// on se rattache à celle du terminal qui a lancé la commande pour que `syncfiles status`, etc. s'affichent.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: appel Win32 sans pointeur ; échoue sans effet s'il n'y a pas de console parente.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console();
     let cli = Cli::parse();
+    // Commandes d'affichage : se taire si la sortie est fermée (ex. « | head », « | grep -q »)
+    // au lieu de paniquer. Le service lui-même (run/start) garde le comportement par défaut de Rust.
+    #[cfg(unix)]
+    if !matches!(cli.cmd, None | Some(Cmd::Run) | Some(Cmd::Start)) {
+        // SAFETY: appelé au démarrage, avant tout autre fil d'exécution.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     let result = match cli.cmd {
         None | Some(Cmd::Start) => start(&cli),
         Some(Cmd::Stop) => stop(&cli),
@@ -125,6 +332,10 @@ fn main() {
         Some(Cmd::Snapshot { ref dossier }) => snapshot(&cli, dossier),
         Some(Cmd::Rollback { ref dossier, ref version, yes }) => rollback(&cli, dossier, version, yes),
         Some(Cmd::Run) => run(&cli),
+        Some(Cmd::Device(ref c)) => device_cmd(&cli, c),
+        Some(Cmd::Folder(ref c)) => folder_cmd(&cli, c),
+        Some(Cmd::Invite(ref c)) => invite_cmd(&cli, c),
+        Some(Cmd::Control(ref c)) => control_cmd(&cli, c),
     };
     if let Err(e) = result {
         eprintln!("Erreur : {e:#}");
@@ -349,9 +560,9 @@ fn status(cli: &Cli) -> Result<()> {
     let devices = s["devices"].as_array().cloned().unwrap_or_default();
     println!("\nMachines ({})", devices.len());
     for d in &devices {
-        let online = d["online"].as_bool() == Some(true);
-        println!("  {} {}{}", if online { "●" } else { "○" }, str_of(&d["name"]), if online { "" } else { " (hors ligne)" });
+        print_device(d);
     }
+    print_requests(&s);
     let conflicts = s["conflicts"].as_array().map_or(0, |c| c.len());
     if conflicts > 0 {
         println!("\n⚠ {conflicts} conflit(s) à résoudre dans l'interface : syncfiles open");
@@ -506,4 +717,527 @@ fn run(cli: &Cli) -> Result<()> {
         tokio::signal::ctrl_c().await?;
         Ok(())
     })
+}
+
+
+// --- Machines, dossiers, invitations, prise de main ----------------------------------
+
+const NOT_RUNNING: &str = "SyncFiles n'est pas lancé. Lancez-le avec : syncfiles start";
+
+fn state(cli: &Cli) -> Result<Value> {
+    running_state(cli.ui_port).ok_or_else(|| anyhow!(NOT_RUNNING))
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn arr(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// Identifiant sans tirets ni espaces, en majuscules, pour comparer un début d'identifiant.
+fn id_key(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
+}
+
+/// Encode un segment d'URL (identifiants, chemins).
+fn enc(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Retrouve une entrée par nom (sans tenir compte de la casse), identifiant, ou début d'identifiant (4 caractères min.).
+fn find_by<'a>(items: &'a [Value], query: &str, id_field: &str, name_field: &str) -> Result<Option<&'a Value>> {
+    if let Some(x) = items.iter().find(|x| s(&x[id_field]) == query || s(&x[name_field]).eq_ignore_ascii_case(query)) {
+        return Ok(Some(x));
+    }
+    let q = id_key(query);
+    if q.len() < 4 {
+        return Ok(None);
+    }
+    let found: Vec<&Value> = items.iter().filter(|x| id_key(s(&x[id_field])).starts_with(&q)).collect();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found[0])),
+        _ => bail!("Plusieurs machines correspondent à « {query} » : précisez l'identifiant"),
+    }
+}
+
+/// Une machine associée, par nom ou identifiant.
+fn find_device(st: &Value, query: &str) -> Result<Value> {
+    let devices = arr(&st["devices"]);
+    if let Some(d) = find_by(&devices, query, "id", "name")? {
+        return Ok(d.clone());
+    }
+    let names: Vec<&str> = devices.iter().map(|d| s(&d["name"])).collect();
+    if names.is_empty() {
+        bail!("Aucune machine associée. Associez-en une : syncfiles device pair <nom|adresse>");
+    }
+    bail!("Machine « {query} » introuvable. Machines associées : {}", names.join(", "))
+}
+
+fn print_device(d: &Value) {
+    let online = d["online"].as_bool() == Some(true);
+    let mut extra = Vec::new();
+    if d["forgotten"].as_bool() == Some(true) {
+        extra.push("ne reconnaît plus cette machine : syncfiles device pair".to_string());
+    } else if !online {
+        extra.push("hors ligne".into());
+    }
+    match s(&d["control_out"]) {
+        "granted" => extra.push("vous avez la main".into()),
+        "pending" => extra.push("prise de main demandée".into()),
+        _ => {}
+    }
+    match s(&d["control_in"]) {
+        "granted" => extra.push("elle a la main ici".into()),
+        "pending" => extra.push("demande à prendre la main".into()),
+        _ => {}
+    }
+    println!(
+        "  {} {:<20} {}  {}{}",
+        if online { "●" } else { "○" },
+        s(&d["name"]),
+        s(&d["id"]),
+        d["address"].as_str().unwrap_or(""),
+        if extra.is_empty() { String::new() } else { format!("  ({})", extra.join(", ")) }
+    );
+}
+
+/// Demandes en attente sur cette machine, avec la commande pour y répondre.
+fn print_requests(st: &Value) {
+    let mut lines = Vec::new();
+    for p in arr(&st["pairings"]) {
+        if p["incoming"].as_bool() == Some(true) {
+            lines.push(format!(
+                "  Association demandée par « {} » ({}) — code {}\n      → syncfiles device accept \"{}\" --code {}   |   syncfiles device refuse \"{}\"",
+                s(&p["name"]), s(&p["address"]), s(&p["code"]), s(&p["name"]), s(&p["code"]).replace(' ', ""), s(&p["name"])
+            ));
+        } else {
+            lines.push(format!("  Association en attente de « {} » — code {}", s(&p["name"]), s(&p["code"])));
+        }
+    }
+    for d in arr(&st["devices"]) {
+        if s(&d["control_in"]) == "pending" {
+            lines.push(format!(
+                "  « {} » demande à prendre la main sur cette machine\n      → syncfiles control accept \"{}\"   |   syncfiles control refuse \"{}\"",
+                s(&d["name"]), s(&d["name"]), s(&d["name"])
+            ));
+        }
+    }
+    for i in arr(&st["invitations"]) {
+        lines.push(format!(
+            "  « {} » partage le dossier « {} » (conflits : {})\n      → syncfiles invite accept \"{}\" --path <chemin>   |   syncfiles invite refuse \"{}\"",
+            s(&i["device_name"]), s(&i["label"]), policy_label(s(&i["policy"])), s(&i["label"]), s(&i["label"])
+        ));
+    }
+    if !lines.is_empty() {
+        println!("\nEn attente de votre réponse ({})", lines.len());
+        for l in lines {
+            println!("{l}");
+        }
+    }
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("Confirmation impossible hors d'un terminal : ajoutez --yes");
+    }
+    print!("{question} [o/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "o" | "oui" | "y" | "yes"))
+}
+
+const SHORT: Duration = Duration::from_secs(10);
+
+fn device_cmd(cli: &Cli, c: &DeviceCmd) -> Result<()> {
+    match c {
+        DeviceCmd::List => {
+            let st = state(cli)?;
+            println!("Cette machine : {} ({})  {}", s(&st["me"]["name"]), s(&st["me"]["id"]), s(&st["me"]["address"]));
+            let devices = arr(&st["devices"]);
+            println!("\nMachines associées ({})", devices.len());
+            if devices.is_empty() {
+                println!("  aucune — syncfiles device pair <nom|identifiant|adresse>");
+            }
+            devices.iter().for_each(print_device);
+            let near = arr(&st["discovered"]);
+            println!("\nÀ proximité, non associées ({})", near.len());
+            for d in &near {
+                println!("  · {:<20} {}  {}", s(&d["name"]), s(&d["id"]), s(&d["address"]));
+            }
+            print_requests(&st);
+            Ok(())
+        }
+        DeviceCmd::Pair { machine, no_wait } => device_pair(cli, machine, *no_wait),
+        DeviceCmd::Accept { machine, code, yes } => {
+            let st = state(cli)?;
+            let incoming: Vec<Value> = arr(&st["pairings"]).into_iter().filter(|p| p["incoming"].as_bool() == Some(true)).collect();
+            let p = find_by(&incoming, machine, "device_id", "name")?
+                .ok_or_else(|| anyhow!("Aucune demande d'association de « {machine} ». Voir : syncfiles device list"))?;
+            let expected = id_key(s(&p["code"]));
+            println!("Demande de « {} » ({}) — code {}", s(&p["name"]), s(&p["address"]), s(&p["code"]));
+            match code {
+                Some(c) if id_key(c) != expected => bail!("Le code ne correspond pas ({c} ≠ {}) : demande non acceptée", s(&p["code"])),
+                Some(_) => {}
+                None if *yes => {}
+                None => {
+                    if !confirm("Le même code s'affiche-t-il sur l'autre machine ?")? {
+                        println!("Non acceptée. Pour refuser : syncfiles device refuse \"{}\"", s(&p["name"]));
+                        return Ok(());
+                    }
+                }
+            }
+            api(cli, "POST", &format!("/api/pairings/{}", enc(s(&p["device_id"]))), serde_json::json!({ "accept": true }), SHORT)?;
+            println!("« {} » est associée.", s(&p["name"]));
+            Ok(())
+        }
+        DeviceCmd::Refuse { machine } => {
+            let st = state(cli)?;
+            let incoming: Vec<Value> = arr(&st["pairings"]).into_iter().filter(|p| p["incoming"].as_bool() == Some(true)).collect();
+            let p = find_by(&incoming, machine, "device_id", "name")?.ok_or_else(|| anyhow!("Aucune demande d'association de « {machine} »"))?;
+            api(cli, "POST", &format!("/api/pairings/{}", enc(s(&p["device_id"]))), serde_json::json!({ "accept": false }), SHORT)?;
+            println!("Demande de « {} » refusée.", s(&p["name"]));
+            Ok(())
+        }
+        DeviceCmd::Remove { machine } => {
+            let d = find_device(&state(cli)?, machine)?;
+            api(cli, "DELETE", &format!("/api/devices/{}", enc(s(&d["id"]))), Value::Null, SHORT)?;
+            println!("« {} » retirée. Aucun fichier n'a été supprimé.", s(&d["name"]));
+            Ok(())
+        }
+    }
+}
+
+fn device_pair(cli: &Cli, machine: &str, no_wait: bool) -> Result<()> {
+    let st = state(cli)?;
+    let known: Vec<Value> = arr(&st["devices"]).into_iter().chain(arr(&st["discovered"])).collect();
+    let body = match find_by(&known, machine, "id", "name")? {
+        Some(d) => serde_json::json!({ "device_id": s(&d["id"]) }),
+        None => serde_json::json!({ "address": machine }),
+    };
+    let before: Vec<String> = arr(&st["devices"]).iter().filter(|d| d["forgotten"].as_bool() != Some(true)).map(|d| s(&d["id"]).to_string()).collect();
+    api(cli, "POST", "/api/devices/pair", body, Duration::from_secs(30))?;
+    println!("Demande envoyée.");
+    let mut shown: Option<(String, String)> = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(300) {
+        let st = state(cli)?;
+        let pending = arr(&st["pairings"]).into_iter().find(|p| p["incoming"].as_bool() != Some(true));
+        if let Some(p) = &pending {
+            if shown.is_none() {
+                println!("Code : {}   (doit être identique sur « {} »)", s(&p["code"]), s(&p["name"]));
+                println!("Sur l'autre machine : syncfiles device accept \"{}\" --code {}", s(&st["me"]["name"]), s(&p["code"]).replace(' ', ""));
+                if no_wait {
+                    return Ok(());
+                }
+                println!("En attente de l'acceptation… (Ctrl+C pour arrêter d'attendre)");
+                shown = Some((s(&p["device_id"]).to_string(), s(&p["name"]).to_string()));
+            }
+        } else if let Some((id, name)) = &shown {
+            let ok = arr(&st["devices"]).iter().any(|d| s(&d["id"]) == id && d["forgotten"].as_bool() != Some(true));
+            if ok {
+                println!("« {name} » est associée.");
+                return Ok(());
+            }
+            bail!("Association refusée ou abandonnée par « {name} »");
+        } else if start.elapsed() > Duration::from_secs(3) {
+            // Déjà connue de l'autre côté : l'association se fait sans demande.
+            if let Some(d) = arr(&st["devices"]).iter().find(|d| !before.contains(&s(&d["id"]).to_string()) && d["forgotten"].as_bool() != Some(true)) {
+                println!("« {} » est associée.", s(&d["name"]));
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    bail!("Pas de réponse après 5 minutes")
+}
+
+fn folder_cmd(cli: &Cli, c: &FolderCmd) -> Result<()> {
+    match c {
+        FolderCmd::List => {
+            let st = state(cli)?;
+            let folders = arr(&st["folders"]);
+            if folders.is_empty() {
+                println!("Aucun dossier synchronisé. Ajoutez-en un : syncfiles folder add <chemin>");
+            }
+            for f in &folders {
+                println!("{}  —  {}{}", s(&f["label"]), s(&f["path"]), if f["paused"].as_bool() == Some(true) { "  (en pause)" } else { "" });
+                println!("    identifiant : {}", s(&f["id"]));
+                for l in arr(&f["links"]) {
+                    let state = if l["accepted"].as_bool() == Some(true) { format!("conflits : {}", policy_label(s(&l["policy"]))) } else { "invitation en attente".into() };
+                    println!("    {} {:<20} {state}", if l["online"].as_bool() == Some(true) { "●" } else { "○" }, s(&l["name"]));
+                }
+            }
+            Ok(())
+        }
+        FolderCmd::Add { chemin, name, share, policy, versions_dir } => {
+            let st = state(cli)?;
+            let mut shares = Vec::new();
+            for m in share {
+                let d = find_device(&st, m)?;
+                shares.push(serde_json::json!({ "device_id": s(&d["id"]), "policy": policy.api() }));
+            }
+            let path = absolute(chemin);
+            let r = api(
+                cli,
+                "POST",
+                "/api/folders",
+                serde_json::json!({ "label": name.clone().unwrap_or_default(), "path": path, "shares": shares, "snapshot_dir": versions_dir.clone().unwrap_or_default() }),
+                Duration::from_secs(60),
+            )?;
+            println!("Dossier ajouté : {path} (identifiant {})", s(&r["id"]));
+            if !share.is_empty() {
+                println!("Invitation envoyée à : {}", share.join(", "));
+            }
+            Ok(())
+        }
+        FolderCmd::Share { dossier, machine, policy, place } => {
+            let f = find_folder(cli, dossier)?;
+            let d = find_device(&state(cli)?, machine)?;
+            let (fid, did) = (s(&f["id"]), s(&d["id"]));
+            api(cli, "POST", &format!("/api/folders/{fid}/share"), serde_json::json!({ "device_id": did, "policy": policy.api() }), SHORT)?;
+            println!("« {} » partagé avec « {} » (conflits : {}).", s(&f["label"]), s(&d["name"]), policy_label(policy.api()));
+            match place {
+                Some(p) => {
+                    api(cli, "POST", &format!("/api/devices/{}/accept", enc(did)), serde_json::json!({ "folder_id": fid, "path": p }), Duration::from_secs(70))?;
+                    println!("Accepté sur « {} » dans {p}.", s(&d["name"]));
+                }
+                None if s(&d["control_out"]) == "granted" => {
+                    println!("Vous avez la main : choisissez l'emplacement là-bas avec");
+                    println!("  syncfiles control place \"{}\" \"{}\" <chemin>", s(&d["name"]), s(&f["label"]));
+                }
+                None => println!("L'autre machine doit accepter l'invitation (ou prenez la main : syncfiles control request \"{}\").", s(&d["name"])),
+            }
+            Ok(())
+        }
+        FolderCmd::Unshare { dossier, machine } => {
+            let f = find_folder(cli, dossier)?;
+            let d = find_device(&state(cli)?, machine)?;
+            api(cli, "POST", &format!("/api/folders/{}/unshare", s(&f["id"])), serde_json::json!({ "device_id": s(&d["id"]) }), SHORT)?;
+            println!("« {} » n'est plus partagé avec « {} ». Les fichiers restent des deux côtés.", s(&f["label"]), s(&d["name"]));
+            Ok(())
+        }
+        FolderCmd::Remove { dossier } => {
+            let f = find_folder(cli, dossier)?;
+            api(cli, "DELETE", &format!("/api/folders/{}", s(&f["id"])), Value::Null, SHORT)?;
+            println!("Synchro de « {} » arrêtée. Les fichiers restent sur le disque.", s(&f["label"]));
+            Ok(())
+        }
+    }
+}
+
+/// Chemin local complet (les chemins relatifs partent du dossier courant ; « ~ » est laissé à SyncFiles).
+fn absolute(p: &str) -> String {
+    let path = Path::new(p);
+    if p.starts_with('~') || path.is_absolute() {
+        return p.to_string();
+    }
+    std::env::current_dir().map(|d| d.join(path).to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
+}
+
+fn find_invitation(st: &Value, dossier: &str, from: Option<&str>) -> Result<Value> {
+    let invitations = arr(&st["invitations"]);
+    let from_id = match from {
+        Some(m) => Some(s(&find_device(st, m)?["id"]).to_string()),
+        None => None,
+    };
+    let found: Vec<&Value> = invitations
+        .iter()
+        .filter(|i| s(&i["label"]).eq_ignore_ascii_case(dossier) || s(&i["folder_id"]) == dossier)
+        .filter(|i| from_id.as_deref().is_none_or(|id| s(&i["device_id"]) == id))
+        .collect();
+    match found.len() {
+        1 => Ok(found[0].clone()),
+        0 if invitations.is_empty() => bail!("Aucune invitation en attente"),
+        0 => {
+            let names: Vec<String> = invitations.iter().map(|i| format!("« {} » de {}", s(&i["label"]), s(&i["device_name"]))).collect();
+            bail!("Invitation « {dossier} » introuvable. En attente : {}", names.join(", "))
+        }
+        _ => bail!("Plusieurs machines partagent « {dossier} » : précisez --from <machine>"),
+    }
+}
+
+fn invite_cmd(cli: &Cli, c: &InviteCmd) -> Result<()> {
+    match c {
+        InviteCmd::List => {
+            let st = state(cli)?;
+            let inv = arr(&st["invitations"]);
+            if inv.is_empty() {
+                println!("Aucune invitation en attente.");
+            }
+            for i in &inv {
+                println!(
+                    "  « {} » de « {} » — conflits : {}   (identifiant {})",
+                    s(&i["label"]), s(&i["device_name"]), policy_label(s(&i["policy"])), s(&i["folder_id"])
+                );
+            }
+            Ok(())
+        }
+        InviteCmd::Accept { dossier, path, from, policy } => {
+            let st = state(cli)?;
+            let i = find_invitation(&st, dossier, from.as_deref())?;
+            let path = path.as_deref().map(absolute).unwrap_or_else(|| format!("~/{}", s(&i["label"])));
+            let mut body = serde_json::json!({ "device_id": s(&i["device_id"]), "folder_id": s(&i["folder_id"]), "path": path });
+            if let Some(p) = policy {
+                body["policy"] = p.api().into();
+            }
+            api(cli, "POST", "/api/invitations/accept", body, Duration::from_secs(60))?;
+            println!("« {} » accepté : enregistré dans {path}.", s(&i["label"]));
+            Ok(())
+        }
+        InviteCmd::Refuse { dossier, from } => {
+            let st = state(cli)?;
+            let i = find_invitation(&st, dossier, from.as_deref())?;
+            api(cli, "POST", "/api/invitations/decline", serde_json::json!({ "device_id": s(&i["device_id"]), "folder_id": s(&i["folder_id"]) }), SHORT)?;
+            println!("Invitation « {} » refusée.", s(&i["label"]));
+            Ok(())
+        }
+    }
+}
+
+fn control_cmd(cli: &Cli, c: &ControlCmd) -> Result<()> {
+    let st = state(cli)?;
+    let dev = |m: &str| find_device(&st, m);
+    let path = |d: &Value, tail: &str| format!("/api/devices/{}/{tail}", enc(s(&d["id"])));
+    match c {
+        ControlCmd::Code => {
+            let r = api(cli, "POST", "/api/control/code", Value::Null, SHORT)?;
+            let until = chrono::DateTime::from_timestamp(r["expires"].as_i64().unwrap_or(0), 0)
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_default();
+            println!("Code de prise de main : {}", s(&r["code"]));
+            println!("Valable une seule fois, jusqu'à {until}. Sur l'autre machine :");
+            println!("  syncfiles control request \"{}\" --code {}", s(&st["me"]["name"]), s(&r["code"]));
+            Ok(())
+        }
+        ControlCmd::Request { machine, code, no_wait } => {
+            let d = dev(machine)?;
+            let name = s(&d["name"]).to_string();
+            if s(&d["control_out"]) == "granted" {
+                println!("Vous avez déjà la main sur « {name} ».");
+                return Ok(());
+            }
+            api(cli, "POST", &path(&d, "control"), serde_json::json!({ "code": code }), SHORT)?;
+            if *no_wait {
+                println!("Demande envoyée à « {name} ». Suivi : syncfiles control status");
+                return Ok(());
+            }
+            if code.is_none() {
+                println!("Demande envoyée. Sur « {name} » : syncfiles control accept \"{}\"  (ou bouton « Accepter » dans l'interface)", s(&st["me"]["name"]));
+                println!("En attente de la réponse… (Ctrl+C pour arrêter d'attendre)");
+            }
+            let id = s(&d["id"]).to_string();
+            let mut result = "pending".to_string();
+            wait_until(Duration::from_secs(if code.is_some() { 20 } else { 300 }), || {
+                result = running_state(cli.ui_port)
+                    .and_then(|st| arr(&st["devices"]).into_iter().find(|x| s(&x["id"]) == id))
+                    .map(|x| s(&x["control_out"]).to_string())
+                    .unwrap_or_else(|| "none".into());
+                result != "pending"
+            });
+            match result.as_str() {
+                "granted" => {
+                    println!("Vous avez la main sur « {name} ».");
+                    println!("  Parcourir   : syncfiles control browse \"{name}\" \"~\"");
+                    println!("  Emplacement : syncfiles control place \"{name}\" <dossier> <chemin-là-bas>");
+                    println!("  Terminer    : syncfiles control end \"{name}\"");
+                    Ok(())
+                }
+                "none" if code.is_some() => bail!("Code refusé par « {name} » (incorrect, expiré ou déjà utilisé)"),
+                "none" => bail!("« {name} » a refusé la prise de main"),
+                _ => bail!("Pas de réponse de « {name} ». La demande reste en attente : syncfiles control status"),
+            }
+        }
+        ControlCmd::Accept { machine } | ControlCmd::Refuse { machine } => {
+            let accept = matches!(c, ControlCmd::Accept { .. });
+            let d = dev(machine)?;
+            api(cli, "POST", &path(&d, "control/respond"), serde_json::json!({ "accept": accept }), SHORT)?;
+            if accept {
+                println!("« {} » a la main : elle peut parcourir vos dossiers, choisir où enregistrer ses partages et les mettre en pause.", s(&d["name"]));
+                println!("Pour la lui retirer : syncfiles control end \"{}\"", s(&d["name"]));
+            } else {
+                println!("Prise de main refusée à « {} ».", s(&d["name"]));
+            }
+            Ok(())
+        }
+        ControlCmd::End { machine } => {
+            let d = dev(machine)?;
+            api(cli, "DELETE", &path(&d, "control"), Value::Null, SHORT)?;
+            println!("Prise de main terminée avec « {} ».", s(&d["name"]));
+            Ok(())
+        }
+        ControlCmd::Status => {
+            let mut any = false;
+            for d in arr(&st["devices"]) {
+                let (o, i) = (s(&d["control_out"]), s(&d["control_in"]));
+                let name = s(&d["name"]);
+                for line in [
+                    (o == "granted").then(|| format!("  Vous avez la main sur « {name} »")),
+                    (o == "pending").then(|| format!("  Demande en attente de réponse de « {name} »")),
+                    (i == "granted").then(|| format!("  « {name} » a la main sur cette machine")),
+                    (i == "pending").then(|| format!("  « {name} » demande la main → syncfiles control accept \"{name}\"")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    println!("{line}");
+                    any = true;
+                }
+            }
+            if !any {
+                println!("Aucune prise de main en cours.");
+            }
+            Ok(())
+        }
+        ControlCmd::Browse { machine, chemin } => {
+            let d = dev(machine)?;
+            let q = chemin.as_deref().unwrap_or("");
+            let r = api(cli, "GET", &format!("{}?path={}", path(&d, "browse"), enc(q)), Value::Null, Duration::from_secs(35))?;
+            println!("« {} » : {}", s(&d["name"]), s(&r["path"]));
+            if let Some(parent) = r["parent"].as_str() {
+                println!("  ..   {parent}");
+            }
+            let dirs = arr(&r["dirs"]);
+            if dirs.is_empty() {
+                println!("  (aucun sous-dossier)");
+            }
+            for x in &dirs {
+                println!("  {}/", s(&x["name"]));
+            }
+            let drives = arr(&r["drives"]);
+            if drives.len() > 1 {
+                println!("Disques :");
+                for x in &drives {
+                    println!("  {:<20} {}", s(&x["name"]), s(&x["path"]));
+                }
+            }
+            Ok(())
+        }
+        ControlCmd::Place { machine, dossier, chemin } => {
+            let d = dev(machine)?;
+            let f = find_folder(cli, dossier)?;
+            api(cli, "POST", &path(&d, "accept"), serde_json::json!({ "folder_id": s(&f["id"]), "path": chemin }), Duration::from_secs(70))?;
+            println!("« {} » est enregistré sur « {} » dans {chemin}. La synchro démarre.", s(&f["label"]), s(&d["name"]));
+            Ok(())
+        }
+        ControlCmd::Pause { machine, dossier } | ControlCmd::Resume { machine, dossier } => {
+            let paused = matches!(c, ControlCmd::Pause { .. });
+            let d = dev(machine)?;
+            let f = find_folder(cli, dossier)?;
+            api(cli, "POST", &path(&d, "pause"), serde_json::json!({ "folder_id": s(&f["id"]), "paused": paused }), Duration::from_secs(35))?;
+            println!("« {} » {} sur « {} ».", s(&f["label"]), if paused { "mis en pause" } else { "repris" }, s(&d["name"]));
+            Ok(())
+        }
+    }
 }

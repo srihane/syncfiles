@@ -397,3 +397,12 @@ h3.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
 .notice { background: var(--warn-soft); color: var(--text); border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.55; }
 .notice b { color: var(--warn); }
 .btn .spinner { border-color: rgba(255,255,255,.35); border-top-color: white; }
+
+/* Prise de main */
+.chip svg { width: 14px; height: 14px; flex: none; }
+.chip .spinner { width: 12px; height: 12px; }
+.chip.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+button.chip.on { cursor: pointer; font: inherit; font-size: inherit; }
+button.chip.on:hover { filter: brightness(0.97); }
+.chip.on .soft { color: inherit; display: inline-flex; align-items: center; gap: 4px; }
+.section-head > .actions { display: flex; gap: 8px; flex-wrap: wrap; }
