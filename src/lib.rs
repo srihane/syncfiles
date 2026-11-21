@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod identity;
 pub mod index;
 pub mod net;
+pub mod remote_desktop;
 pub mod snapshot;
 pub mod sync;
 pub mod web;

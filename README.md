@@ -16,6 +16,7 @@ Les deux parlent au même service en arrière-plan : une action faite dans l'une
 3. [Premiers pas en ligne de commande (serveur)](#3-premiers-pas-en-ligne-de-commande-serveur)
 4. [Prendre la main sur une autre machine](#4-prendre-la-main-sur-une-autre-machine)
 5. [Couper et relancer la synchronisation](#5-couper-et-relancer-la-synchronisation)
+   · [Bureau à distance](#bureau-à-distance)
 6. [Référence complète des commandes](#6-référence-complète-des-commandes)
 7. [Installer sur un serveur (Linux, Windows, macOS)](#7-installer-sur-un-serveur)
 8. [Points de restauration et retour en arrière](#8-points-de-restauration-et-retour-en-arrière)
@@ -274,6 +275,21 @@ Plusieurs niveaux, du plus léger au plus définitif :
 - **Une pause faite sur l'autre machine** (par quelqu'un sur place, ou par vous avec la main) ne peut être relancée que par elle, ou par vous si vous avez la main.
 - La pause **survit au redémarrage** : un dossier en pause le reste jusqu'à ce qu'on le relance.
 
+### Bureau à distance
+
+Pour **voir et contrôler l'écran** d'une machine associée (comme TeamViewer), SyncFiles ouvre l'outil installé, déjà dirigé vers l'adresse de cette machine. L'image, le clavier et la souris passent par cet outil, pas par SyncFiles.
+
+**Machines** → **Bureau à distance** sur la machine voulue, ou `syncfiles device desktop <machine> --with <outil>` :
+
+| Outil | `--with` | Vers | À préparer |
+|---|---|---|---|
+| RustDesk (défaut) | `rustdesk` | Windows, Mac, Linux | [RustDesk](https://rustdesk.com) installé sur les deux machines. Indiquez l'**ID RustDesk** de l'autre machine (`--id 123456789`), ou laissez vide pour passer par son adresse IP : il faut alors activer là-bas RustDesk → Paramètres → Sécurité → « Activer l'accès direct par IP » |
+| Bureau à distance Windows | `rdp` | PC Windows Pro / Server | Bureau à distance activé sur le PC (Paramètres → Système → Bureau à distance). Depuis un Mac : application « Windows App » (Mac App Store). SyncFiles écrit un fichier `.rdp` dans `remote-desktop/` du dossier de configuration et l'ouvre |
+| Partage d'écran | `vnc` | Mac | Sur le Mac distant : Réglages Système → Général → Partage → Partage d'écran. Depuis Windows ou Linux, il faut un client VNC |
+| Terminal SSH | `ssh` | Serveurs | Serveur SSH sur l'autre machine. L'interface affiche la commande à copier ; `syncfiles device desktop Serveur --with ssh --user admin` lance directement la connexion |
+
+L'interface mémorise, pour chaque machine, le dernier outil et l'ID RustDesk utilisés.
+
 ---
 
 ## 6. Référence complète des commandes
@@ -302,6 +318,7 @@ Toutes les commandes ont une aide : `syncfiles <commande> --help`, par exemple `
 | `device accept <machine> [--code C] [--yes]` | Accepte une demande d'association. Avec `--code`, refuse si le code ne correspond pas |
 | `device refuse <machine>` | Refuse une demande d'association |
 | `device remove <machine>` | Retire une machine associée (aucun fichier supprimé) |
+| `device desktop <machine> [--with rustdesk\|rdp\|vnc\|ssh] [--id ID] [--user U]` | Ouvre le [bureau à distance](#bureau-à-distance) vers la machine ; avec `ssh`, s'y connecte dans ce terminal |
 
 ### Dossiers — `syncfiles folder …`
 
@@ -343,6 +360,9 @@ Toutes les commandes ont une aide : `syncfiles <commande> --help`, par exemple `
 
 | Commande | Rôle |
 |---|---|
+| `auto-versions` | Affiche si les versions automatiques sont activées, et leur fréquence |
+| `auto-versions on [--every 1h] [--max 2]` / `auto-versions off` | Active ou coupe les versions automatiques de tous les dossiers. `--every` : `5m`, `45m`, `1h`, `6h`… (de 5 minutes à 168 heures). `--max` : nombre de versions automatiques gardées par dossier |
+| `auto-versions --every 30m` / `auto-versions --max 5` | Change seulement la fréquence, ou le maximum |
 | `versions <dossier>` | Liste numérotée des points (1 = le plus récent) |
 | `snapshot <dossier>` | Crée un point maintenant |
 | `rollback <dossier> <n°\|identifiant> [--yes]` | Rembobine le dossier (aperçu, puis confirmation) |
@@ -433,10 +453,25 @@ puis ouvrez `http://localhost:8485` dans votre navigateur. Le plus souvent, la [
 
 ## 8. Points de restauration et retour en arrière
 
-Une suppression ou une corruption sur une machine est recopiée sur les autres : c'est le principe de la synchronisation. Pour pouvoir revenir en arrière, **chaque machine garde ses propres points de restauration**, celle qui envoie comme celles qui reçoivent :
+Une suppression ou une corruption sur une machine est recopiée sur les autres : c'est le principe de la synchronisation. Pour pouvoir revenir en arrière, **chaque machine peut garder ses propres points de restauration**, celle qui envoie comme celles qui reçoivent.
 
-- un point **automatique par heure** et par dossier (seulement s'il y a eu des changements) : tous gardés **48 h**, puis **un par jour** pendant **30 jours** ;
-- un point **manuel** quand vous voulez (bouton « Créer un point maintenant » ou `syncfiles snapshot`) ;
+**Les versions automatiques sont désactivées par défaut.** Pour les activer : ⚙ **Réglages** → **Enregistrer les versions**, puis réglez :
+
+- **Toutes les** *X* **minutes / heures** : 1 heure par défaut, de 5 minutes à 168 heures ;
+- **Garder au maximum** *N* **versions par dossier** : **2** par défaut. Quand une nouvelle version automatique est créée, la plus ancienne au-delà de *N* est supprimée.
+
+En ligne de commande :
+
+```bash
+syncfiles auto-versions on --every 1h --max 2
+syncfiles auto-versions --every 45m      # change seulement la fréquence
+syncfiles auto-versions off
+```
+
+Le réglage vaut pour tous les dossiers de cette machine, qui décide seule (chaque machine a le sien). Une fois coupées, plus aucune version automatique n'est créée ; celles qui existent restent consultables, dans la limite du maximum.
+
+- un point **automatique** par dossier à la fréquence choisie, si les versions sont activées (seulement s'il y a eu des changements) : seuls les *N* plus récents sont gardés ;
+- un point **manuel** quand vous voulez (bouton « Enregistrer maintenant » ou `syncfiles snapshot`) ; les points manuels et ceux créés juste avant une restauration **ne comptent pas** dans le maximum : ils sont gardés **30 jours** ;
 - stockés dans le dossier de configuration (`snapshots/`), ou à l'emplacement choisi pour le dossier (⋯ → « Emplacement des versions », ou `--versions-dir`), **pas** dans le dossier synchronisé : ils ne sont pas eux-mêmes synchronisés ;
 - contenu découpé en blocs dédupliqués : un fichier inchangé ne coûte rien d'un point à l'autre.
 
@@ -531,7 +566,8 @@ Journaux : `syncfiles.log` dans le dossier de configuration (ou `journalctl -u s
 
 - Les dossiers vides et les liens symboliques ne sont pas synchronisés.
 - Pas de relais Internet : les machines doivent pouvoir se joindre directement (même réseau, VPN, ou port ouvert).
-- Les points automatiques sont horaires : une modification faite puis abîmée dans la même heure, avant le point suivant, n'est pas récupérable (créez un point manuel avant une opération risquée).
+- Les versions automatiques sont désactivées par défaut. Activées, une modification faite puis abîmée entre deux points n'est pas récupérable (créez un point manuel avant une opération risquée).
+- Le bureau à distance dépend d'un outil externe (RustDesk, Bureau à distance Windows, Partage d'écran) : SyncFiles ne fait que l'ouvrir vers la bonne adresse.
 - Les points de restauration d'un dossier retiré de la synchro sont conservés (dossier `snapshots/` de la configuration).
 - La prise de main exige que les **deux** machines aient une version qui la gère, et elle doit être redemandée après une déconnexion.
 - Les conflits « Me demander » se résolvent dans l'interface (pas encore en ligne de commande).
@@ -551,5 +587,6 @@ Code :
 - `src/index.rs` : analyse des dossiers et *version vectors* ;
 - `src/sync.rs` : décisions et conflits ;
 - `src/web.rs` : API HTTP locale ;
+- `src/remote_desktop.rs` : ouverture du bureau à distance ;
 - `src/main.rs` : ligne de commande ;
 - `ui/` : interface, embarquée dans le binaire.

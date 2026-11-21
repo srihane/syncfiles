@@ -446,6 +446,31 @@ impl App {
         });
     }
 
+    /// Active ou coupe les versions automatiques, et règle leur fréquence (en minutes).
+    /// `max_versions` : nombre de points automatiques gardés par dossier.
+    pub fn set_versions(&self, enabled: bool, every_minutes: Option<u32>, max_versions: Option<u32>) -> Result<()> {
+        use crate::config::{MAX_VERSIONS_LIMIT, VERSION_INTERVAL_MAX, VERSION_INTERVAL_MIN};
+        if every_minutes.is_some_and(|m| !(VERSION_INTERVAL_MIN..=VERSION_INTERVAL_MAX).contains(&m)) {
+            bail!("Fréquence entre 5 minutes et 168 heures (7 jours)");
+        }
+        if max_versions.is_some_and(|n| !(1..=MAX_VERSIONS_LIMIT).contains(&n)) {
+            bail!("Nombre de versions entre 1 et {MAX_VERSIONS_LIMIT}");
+        }
+        {
+            let mut c = self.config.lock();
+            if let Some(m) = every_minutes {
+                c.versions.every_minutes = m;
+            }
+            if let Some(n) = max_versions {
+                c.versions.max_versions = n;
+            }
+            c.versions.enabled = enabled;
+        }
+        self.save_config();
+        self.emit();
+        Ok(())
+    }
+
     pub fn set_autostart(&self, enabled: bool) -> Result<()> {
         crate::autostart::set(enabled, &self.opts)?;
         self.emit();
@@ -1004,6 +1029,23 @@ impl App {
         Ok(serde_json::from_slice(&data)?)
     }
 
+    /// Adresse IP connue d'une machine associée : celle de la connexion en cours, sinon la dernière mémorisée.
+    pub fn device_ip(&self, id: &str) -> Option<std::net::IpAddr> {
+        if let Some(p) = self.peer(id) {
+            return Some(p.addr.ip());
+        }
+        self.device_addrs(id).first().map(|a| a.ip())
+    }
+
+    /// Ouvre l'outil de bureau à distance choisi vers une machine associée.
+    pub fn open_remote_desktop(&self, id: &str, method: crate::remote_desktop::Method, rustdesk_id: Option<&str>) -> Result<String> {
+        if !self.is_trusted(id) {
+            bail!("Machine inconnue");
+        }
+        let ip = self.device_ip(id).ok_or_else(|| anyhow!("Adresse de {} inconnue : elle doit avoir été en ligne au moins une fois", self.device_name(id)))?;
+        crate::remote_desktop::launch(method, ip, &self.device_name(id), rustdesk_id, &self.opts.home.join("remote-desktop"))
+    }
+
     /// Met en pause ou relance un dossier partagé sur une machine dont on a la main.
     pub async fn remote_set_paused(&self, id: &str, folder_id: &str, paused: bool) -> Result<()> {
         let p = self.controlled_peer(id)?;
@@ -1152,13 +1194,35 @@ impl App {
     /// sur chaque machine qui en a une copie : on peut revenir en arrière n'importe où.
     async fn periodic_snapshots(self: Arc<Self>) {
         let mut checked: HashMap<String, i64> = HashMap::new();
+        let mut last_prune = 0;
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            let folders = self.config.lock().folders.clone();
+            let (versions, folders) = {
+                let c = self.config.lock();
+                (c.versions, c.folders.clone())
+            };
+            if !versions.enabled {
+                // Pas de nouveaux points, mais les anciens continuent d'expirer normalement.
+                if now() - last_prune >= 3600 {
+                    last_prune = now();
+                    for cfg in &folders {
+                        let store = self.snapshots(&cfg.id);
+                        let days = cfg.snapshot_days;
+                        let max = Some(versions.max_versions);
+                        let res = tokio::task::spawn_blocking(move || if store.list().is_empty() { Ok(()) } else { store.prune(days, max) }).await;
+                        if let Ok(Err(e)) = res {
+                            warn!("ménage des versions de {} : {e:#}", cfg.label);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            let every = i64::from(versions.every_minutes.max(crate::config::VERSION_INTERVAL_MIN)) * 60;
             for cfg in folders.iter().filter(|f| !f.paused) {
                 let last = self.snapshots(&cfg.id).list().first().map_or(0, |s| s.time);
                 let last = last.max(checked.get(&cfg.id).copied().unwrap_or(0));
-                if now() - last < 3600 {
+                if now() - last < every {
                     continue;
                 }
                 checked.insert(cfg.id.clone(), now());
@@ -1168,7 +1232,7 @@ impl App {
                     Err(e) => warn!("point de restauration de {} : {e:#}", cfg.label),
                 }
             }
-            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }
 
@@ -1195,9 +1259,10 @@ impl App {
         let files = self.current_files(&f, &cfg, false).await?;
         let store = self.snapshots(folder_id);
         let (root, days, kind) = (cfg.path.clone(), cfg.snapshot_days, kind.to_string());
+        let max = Some(self.config.lock().versions.max_versions);
         let summary = tokio::task::spawn_blocking(move || {
             let s = store.create(&root, &files, &kind)?;
-            store.prune(days)?;
+            store.prune(days, max)?;
             Ok::<_, anyhow::Error>(s)
         })
         .await??;
@@ -1892,6 +1957,7 @@ impl App {
             "me": { "id": self.identity.id, "name": config.name, "address": my_ip },
             "home": directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()),
             "autostart": crate::autostart::is_enabled(),
+            "versions": config.versions,
             "folders": folders,
             "devices": devices,
             "discovered": discovered,

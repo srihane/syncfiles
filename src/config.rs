@@ -85,6 +85,39 @@ impl FolderConfig {
     }
 }
 
+/// Versions (points de restauration) automatiques, réglées pour tous les dossiers de cette machine.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionsConfig {
+    /// Désactivé par défaut : seuls les points créés à la main (et avant une restauration) existent.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Intervalle entre deux points automatiques d'un même dossier, en minutes.
+    #[serde(default = "default_every_minutes")]
+    pub every_minutes: u32,
+    /// Nombre maximum de points automatiques gardés par dossier (les plus récents).
+    #[serde(default = "default_max_versions")]
+    pub max_versions: u32,
+}
+
+fn default_every_minutes() -> u32 {
+    60
+}
+
+fn default_max_versions() -> u32 {
+    2
+}
+
+impl Default for VersionsConfig {
+    fn default() -> Self {
+        Self { enabled: false, every_minutes: default_every_minutes(), max_versions: default_max_versions() }
+    }
+}
+
+/// Bornes de l'intervalle, en minutes (de 5 minutes à 1 semaine), et du nombre de versions gardées.
+pub const VERSION_INTERVAL_MIN: u32 = 5;
+pub const VERSION_INTERVAL_MAX: u32 = 7 * 24 * 60;
+pub const MAX_VERSIONS_LIMIT: u32 = 1000;
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Config {
     pub name: String,
@@ -92,6 +125,8 @@ pub struct Config {
     pub devices: Vec<DeviceConfig>,
     #[serde(default)]
     pub folders: Vec<FolderConfig>,
+    #[serde(default)]
+    pub versions: VersionsConfig,
 }
 
 impl Config {

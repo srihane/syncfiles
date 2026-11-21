@@ -60,6 +60,17 @@ enum Cmd {
         /// Nom, identifiant ou chemin du dossier
         dossier: String,
     },
+    /// Versions automatiques de tous les dossiers : on, off, fréquence (désactivées par défaut)
+    AutoVersions {
+        #[arg(value_enum)]
+        action: Option<OnOff>,
+        /// Fréquence : 5m, 30m, 1h, 6h… (de 5 minutes à 168 heures)
+        #[arg(long, value_name = "DURÉE")]
+        every: Option<String>,
+        /// Nombre maximum de versions automatiques gardées par dossier (défaut : 2)
+        #[arg(long, value_name = "N")]
+        max: Option<u32>,
+    },
     /// Liste les points de restauration d'un dossier
     Versions {
         /// Nom, identifiant ou chemin du dossier
@@ -121,6 +132,42 @@ enum DeviceCmd {
     Refuse { machine: String },
     /// Retire une machine associée (aucun fichier n'est supprimé)
     Remove { machine: String },
+    /// Ouvre le bureau à distance vers une machine (RustDesk, Bureau à distance Windows, Partage d'écran) ou s'y connecte en SSH
+    Desktop {
+        machine: String,
+        /// Outil à utiliser
+        #[arg(long = "with", value_enum, default_value_t = Desktop::Rustdesk)]
+        with: Desktop,
+        /// Identifiant RustDesk de l'autre machine (sinon : son adresse IP, avec l'accès direct par IP activé là-bas)
+        #[arg(long)]
+        id: Option<String>,
+        /// Utilisateur pour SSH
+        #[arg(long)]
+        user: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Desktop {
+    /// RustDesk (installé sur les deux machines)
+    Rustdesk,
+    /// Bureau à distance Windows (fichier .rdp)
+    Rdp,
+    /// Partage d'écran macOS / client VNC
+    Vnc,
+    /// Terminal SSH, lancé directement
+    Ssh,
+}
+
+impl Desktop {
+    fn api(self) -> &'static str {
+        match self {
+            Desktop::Rustdesk => "rustdesk",
+            Desktop::Rdp => "rdp",
+            Desktop::Vnc => "vnc",
+            Desktop::Ssh => "ssh",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -330,6 +377,7 @@ fn main() {
         Some(Cmd::Pause { ref dossier }) => set_paused(&cli, dossier, true),
         Some(Cmd::Resume { ref dossier }) => set_paused(&cli, dossier, false),
         Some(Cmd::Versions { ref dossier }) => versions(&cli, dossier),
+        Some(Cmd::AutoVersions { action, ref every, max }) => auto_versions(&cli, action, every.as_deref(), max),
         Some(Cmd::Snapshot { ref dossier }) => snapshot(&cli, dossier),
         Some(Cmd::Rollback { ref dossier, ref version, yes }) => rollback(&cli, dossier, version, yes),
         Some(Cmd::Run) => run(&cli),
@@ -525,6 +573,7 @@ fn status(cli: &Cli) -> Result<()> {
         println!("  Adresse   : {addr}");
     }
     println!("  Démarrage : {autostart}");
+    println!("  Versions  : {}", versions_line(&s));
 
     let folders = s["folders"].as_array().cloned().unwrap_or_default();
     println!("\nDossiers ({})", folders.len());
@@ -584,6 +633,66 @@ fn set_paused(cli: &Cli, query: &str, paused: bool) -> Result<()> {
     Ok(())
 }
 
+/// « 15m », « 90min », « 1h », « 2 h », « 1j », « 1d » ou un nombre de minutes.
+fn parse_every(text: &str) -> Result<u32> {
+    let t = text.trim().to_lowercase().replace(' ', "");
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: u32 = num.parse().map_err(|_| anyhow!("Fréquence invalide : {text} (ex. 30m, 1h, 1j)"))?;
+    let minutes = match unit {
+        "" | "m" | "min" | "mn" | "minute" | "minutes" => n,
+        "h" | "heure" | "heures" => n * 60,
+        "j" | "d" | "jour" | "jours" | "day" | "days" => n * 1440,
+        _ => bail!("Fréquence invalide : {text} (ex. 30m, 1h, 1j)"),
+    };
+    if !(5..=7 * 1440).contains(&minutes) {
+        bail!("Fréquence entre 5 minutes et 168 heures (7 jours)");
+    }
+    Ok(minutes)
+}
+
+fn every_label(minutes: u64) -> String {
+    match minutes {
+        60 => "chaque heure".into(),
+        m if m % 60 == 0 => format!("toutes les {} heures", m / 60),
+        m => format!("toutes les {m} minutes"),
+    }
+}
+
+fn versions_line(s: &Value) -> String {
+    let v = &s["versions"];
+    if v["enabled"].as_bool() == Some(true) {
+        format!(
+            "activées, {}, {} au maximum par dossier",
+            every_label(v["every_minutes"].as_u64().unwrap_or(60)),
+            v["max_versions"].as_u64().unwrap_or(2)
+        )
+    } else {
+        "désactivées".into()
+    }
+}
+
+fn auto_versions(cli: &Cli, action: Option<OnOff>, every: Option<&str>, max: Option<u32>) -> Result<()> {
+    let st = state(cli)?;
+    let every = every.map(parse_every).transpose()?;
+    let enabled = match action {
+        Some(OnOff::On) => true,
+        Some(OnOff::Off) => false,
+        None if every.is_some() || max.is_some() => st["versions"]["enabled"].as_bool() == Some(true),
+        None => {
+            println!("Versions automatiques : {}", versions_line(&st));
+            println!("  Activer : syncfiles auto-versions on --every 1h --max 2   ·   Couper : syncfiles auto-versions off");
+            return Ok(());
+        }
+    };
+    api(cli, "POST", "/api/settings/versions", serde_json::json!({ "enabled": enabled, "every_minutes": every, "max_versions": max }), SHORT)?;
+    println!("Versions automatiques : {}", versions_line(&state(cli)?));
+    if !enabled {
+        println!("Les versions déjà enregistrées restent disponibles (syncfiles versions <dossier>) et expirent normalement.");
+    }
+    Ok(())
+}
+
 fn format_time(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|t| t.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
@@ -609,7 +718,7 @@ fn versions(cli: &Cli, query: &str) -> Result<()> {
     let (list, usage) = version_list(cli, f["id"].as_str().unwrap_or(""))?;
     println!("Points de restauration de « {} » — {} utilisés, conservés {} jours", f["label"].as_str().unwrap_or(""), human_bytes(usage), f["snapshot_days"]);
     if list.is_empty() {
-        println!("  aucun pour l'instant (un point est créé automatiquement chaque jour, ou : syncfiles snapshot {query})");
+        println!("  aucun pour l'instant. Créer un point : syncfiles snapshot {query}   ·   Points automatiques : syncfiles auto-versions on --every 1h --max 2");
     }
     for (i, v) in list.iter().enumerate() {
         println!(
@@ -881,6 +990,30 @@ fn device_cmd(cli: &Cli, c: &DeviceCmd) -> Result<()> {
             Ok(())
         }
         DeviceCmd::Pair { machine, no_wait } => device_pair(cli, machine, *no_wait),
+        DeviceCmd::Desktop { machine, with, id, user } => {
+            let d = find_device(&state(cli)?, machine)?;
+            let r = api(
+                cli,
+                "POST",
+                &format!("/api/devices/{}/desktop", enc(s(&d["id"]))),
+                serde_json::json!({ "method": with.api(), "rustdesk_id": id, "user": user }),
+                Duration::from_secs(20),
+            )?;
+            if let Some(cmd) = r["command"].as_str() {
+                // SSH : on lance directement la connexion dans ce terminal.
+                println!("{cmd}");
+                let mut parts = cmd.split_whitespace();
+                let status = Command::new(parts.next().unwrap_or("ssh")).args(parts).status();
+                match status {
+                    Ok(st) if !st.success() => std::process::exit(st.code().unwrap_or(1)),
+                    Ok(_) => {}
+                    Err(_) => bail!("La commande ssh est introuvable sur cette machine. À taper ailleurs : {cmd}"),
+                }
+            } else {
+                println!("{}", s(&r["message"]));
+            }
+            Ok(())
+        }
         DeviceCmd::Accept { machine, code, yes } => {
             let st = state(cli)?;
             let incoming: Vec<Value> = arr(&st["pairings"]).into_iter().filter(|p| p["incoming"].as_bool() == Some(true)).collect();
@@ -1241,5 +1374,23 @@ fn control_cmd(cli: &Cli, c: &ControlCmd) -> Result<()> {
             println!("« {} » {} sur « {} ».", s(&f["label"]), if paused { "mis en pause" } else { "repris" }, s(&d["name"]));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_every;
+
+    #[test]
+    fn every_durations() {
+        assert_eq!(parse_every("1h").unwrap(), 60);
+        assert_eq!(parse_every("30m").unwrap(), 30);
+        assert_eq!(parse_every("2 h").unwrap(), 120);
+        assert_eq!(parse_every("1j").unwrap(), 1440);
+        assert_eq!(parse_every("90").unwrap(), 90);
+        assert_eq!(parse_every("5m").unwrap(), 5);
+        assert!(parse_every("4m").is_err());
+        assert!(parse_every("169h").is_err());
+        assert!(parse_every("abc").is_err());
     }
 }

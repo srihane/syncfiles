@@ -26,6 +26,7 @@ const I = {
   power: svg('<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>'),
   history: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>'),
   hand: svg('<path d="M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"/>'),
+  screen: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
   radar: svg('<path d="M5 12a7 7 0 0 1 14 0M8.5 12a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="12" r="1"/><path d="M12 13v7"/>'),
 };
 
@@ -351,6 +352,7 @@ function renderDevices() {
         <div class="grow"><div class="title">${esc(d.name)}</div>
           <div class="sub">${d.forgotten ? "Ne reconnaît plus cette machine — associez-les à nouveau" : d.online ? "En ligne" : "Hors ligne"}${d.address ? " · " + esc(d.address) : ""}</div></div>
         ${d.forgotten ? `<button class="btn primary" data-action="pair" data-id="${esc(d.id)}">${I.link} Réassocier</button>` : controlButton(d)}
+        ${d.address ? `<button class="btn ghost" data-action="desktop" data-id="${esc(d.id)}" title="Voir et contrôler l'écran de cette machine avec RustDesk, le Bureau à distance ou le Partage d'écran">${I.screen} Bureau à distance</button>` : ""}
         <button class="btn ghost danger" data-action="remove-device" data-id="${esc(d.id)}">Retirer</button>
       </div>`).join("")
     : `<div class="list-empty">Aucune machine associée pour l'instant. Lancez SyncFiles sur une autre machine du même réseau : elle apparaîtra ci-dessous.</div>`;
@@ -693,6 +695,69 @@ function controlRequestDialog(deviceId) {
   });
 }
 
+const DESKTOP_METHODS = [
+  ["rustdesk", "RustDesk", "Windows, Mac et Linux. RustDesk doit être installé sur les deux machines."],
+  ["rdp", "Bureau à distance Windows", "Vers un PC Windows Pro ou Server, avec le Bureau à distance activé. Sur Mac : application « Windows App »."],
+  ["vnc", "Partage d'écran (Mac)", "Vers un Mac avec Réglages Système → Général → Partage → Partage d'écran activé."],
+  ["ssh", "Terminal SSH", "Vers un serveur : donne la commande à taper dans un terminal."],
+];
+
+/** Mémorise par machine la dernière façon de s'y connecter (confort local, facultatif). */
+const desktopPrefs = {
+  get(id) { try { return JSON.parse(localStorage.getItem("desktop:" + id) || "{}"); } catch { return {}; } },
+  set(id, v) { try { localStorage.setItem("desktop:" + id, JSON.stringify(v)); } catch { /* stockage indisponible */ } },
+};
+
+function remoteDesktopDialog(deviceId) {
+  const dev = S.devices.find((d) => d.id === deviceId);
+  if (!dev) return;
+  const pref = desktopPrefs.get(deviceId);
+  const method = pref.method || "rustdesk";
+  const ip = (dev.address || "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  const m = modal(`${head(`Bureau à distance vers « ${esc(dev.name)} »`, `Ouvre l'outil choisi, déjà dirigé vers ${esc(ip)}. L'image et la souris passent par cet outil, pas par SyncFiles.`)}
+    <div class="modal-body">
+      <div class="options">${DESKTOP_METHODS.map(([id, title, desc]) => `
+        <label class="option ${id === method ? "selected" : ""}">
+          <input type="radio" name="method" value="${id}" ${id === method ? "checked" : ""}>
+          <div><div class="o-title">${title}</div><div class="o-desc">${desc}</div></div></label>`).join("")}</div>
+      <div class="field" data-for="rustdesk" style="margin-top:14px"><label>ID RustDesk de « ${esc(dev.name)} » <span style="font-weight:400;color:var(--muted)">(optionnel)</span></label>
+        <input class="input" data-rustdesk value="${esc(pref.rustdesk_id || "")}" placeholder="ex. 123 456 789" autocomplete="off">
+        <span class="hint">Affiché dans RustDesk sur l'autre machine. Vide : connexion par adresse IP (${esc(ip)}), à autoriser là-bas dans RustDesk → Paramètres → Sécurité → « Activer l'accès direct par IP ».</span></div>
+      <div class="field" data-for="ssh" style="margin-top:14px"><label>Utilisateur <span style="font-weight:400;color:var(--muted)">(optionnel)</span></label>
+        <input class="input" data-user value="${esc(pref.user || "")}" placeholder="ex. admin" autocomplete="off">
+        <div data-ssh-out></div></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Fermer</button><button class="btn primary" data-go>Ouvrir</button></div>`);
+  bindOptions(m.el);
+  const current = () => m.el.querySelector("input[name=method]:checked").value;
+  const sync = () => {
+    m.el.querySelectorAll("[data-for]").forEach((el) => { el.hidden = el.dataset.for !== current(); });
+    $("[data-go]", m.el).textContent = current() === "ssh" ? "Afficher la commande" : "Ouvrir";
+  };
+  m.el.addEventListener("change", sync);
+  sync();
+  m.el.addEventListener("click", async (e) => {
+    const copy = e.target.closest("[data-copy]");
+    if (copy) {
+      try { await navigator.clipboard.writeText(copy.dataset.copy); toast("Commande copiée"); } catch { toast("Copie impossible : sélectionnez le texte", true); }
+      return;
+    }
+    if (!e.target.closest("[data-go]")) return;
+    const body = { method: current(), rustdesk_id: $("[data-rustdesk]", m.el).value.trim() || null, user: $("[data-user]", m.el).value.trim() || null };
+    desktopPrefs.set(deviceId, body);
+    try {
+      const r = await api("POST", `/api/devices/${encodeURIComponent(deviceId)}/desktop`, body);
+      if (r.command) {
+        $("[data-ssh-out]", m.el).innerHTML = `<div class="input-row" style="margin-top:10px"><code class="input" style="display:flex;align-items:center">${esc(r.command)}</code>
+          <button class="btn" data-copy="${esc(r.command)}">Copier</button></div>`;
+      } else {
+        toast(r.message);
+        m.close();
+      }
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
 async function controlCodeDialog() {
   let r;
   try { r = await api("POST", "/api/control/code"); } catch (e) { return toast(e.message, true); }
@@ -758,7 +823,9 @@ async function versionsDialog(folderId) {
   const drawList = () => {
     let list;
     if (!st.versions) list = `<div class="list-empty scanning" style="padding:0"><span class="spinner"></span>Chargement…</div>`;
-    else if (!st.versions.length) list = `<div class="list-empty" style="padding:0">Aucune version pour l'instant. La première sera enregistrée automatiquement dans quelques minutes, ou cliquez sur « Enregistrer maintenant ».</div>`;
+    else if (!st.versions.length) list = `<div class="list-empty" style="padding:0">Aucune version pour l'instant. ${S.versions?.enabled
+      ? "La première sera enregistrée automatiquement dans quelques minutes, ou cliquez sur « Enregistrer maintenant »."
+      : "Les versions automatiques sont désactivées (⚙ Réglages) : cliquez sur « Enregistrer maintenant » pour en créer une."}</div>`;
     else {
       let day = null;
       list = `<div class="timeline">${st.versions.map((v) => {
@@ -774,7 +841,10 @@ async function versionsDialog(folderId) {
     }
     $("[data-step]", m.el).innerHTML = `${head(`Historique de « ${esc(f.label)} »`, "Choisissez le moment auquel vous voulez revenir.", [true, false])}
       <div class="modal-body">
-        <p class="hint" style="margin:0 0 14px">Cette machine enregistre une version du dossier <b>chaque heure</b> s'il a changé (gardées 48 h), puis <b>une par jour</b> pendant ${f.snapshot_days} jours. Ces versions restent sur cette machine et ne sont pas synchronisées.</p>
+        <p class="hint" style="margin:0 0 14px">${S.versions?.enabled
+          ? `Cette machine enregistre une version du dossier <b>${esc(everyLabel(S.versions.every_minutes))}</b> s'il a changé, et garde les <b>${S.versions.max_versions} plus récentes</b>. Celles créées avec « Enregistrer maintenant » ou avant une remise en état ne comptent pas dans ce maximum (gardées ${f.snapshot_days} jours).`
+          : `Versions automatiques <b>désactivées</b> (⚙ Réglages) : seules celles créées avec « Enregistrer maintenant » ou avant une remise en état existent. Elles sont gardées ${f.snapshot_days} jours.`}
+          Ces versions restent sur cette machine et ne sont pas synchronisées.</p>
         <p class="hint" style="margin:-6px 0 14px">Rangées dans <code title="${esc(f.snapshot_dir)}">${esc(homeShort(f.snapshot_dir))}</code> · <a href="#" data-location>Changer d'emplacement…</a></p>
         ${list}
       </div>
@@ -990,7 +1060,14 @@ function pairByAddress() {
   $("[data-addr]", m.el).addEventListener("keydown", (e) => e.key === "Enter" && go());
 }
 
+const everyShort = (mn) => (mn % 60 === 0 ? `${mn / 60} h` : `${mn} min`);
+const everyLabel = (mn) => (mn === 60 ? "chaque heure" : `toutes les ${everyShort(mn)}`);
+
 function settingsDialog() {
+  // Fréquence affichée en heures si elle tombe juste, sinon en minutes.
+  const every = S.versions?.every_minutes ?? 60;
+  const everyUnit = every % 60 === 0 ? 60 : 1;
+  const everyValue = every / everyUnit;
   const m = modal(`${head("Réglages")}
     <div class="modal-body" style="padding-top:6px">
       <div class="switch-row">
@@ -1003,6 +1080,21 @@ function settingsDialog() {
         <label class="switch"><input type="checkbox" data-autostart ${S.autostart ? "checked" : ""}><span></span></label>
       </div>
       <div class="switch-row">
+        <div class="grow"><div class="title">Enregistrer les versions</div>
+          <div class="sub">Garde automatiquement des points de restauration de chaque dossier, s'il a changé. Désactivé : seules les versions créées à la main existent.</div>
+          <div class="every" data-every-row ${S.versions?.enabled ? "" : "hidden"}>
+            <span>Toutes les</span>
+            <input class="input input-sm" type="number" min="1" data-every value="${everyValue}" style="width:64px">
+            <select class="input input-sm" data-unit>
+              <option value="1" ${everyUnit === 1 ? "selected" : ""}>minutes</option>
+              <option value="60" ${everyUnit === 60 ? "selected" : ""}>heures</option></select>
+            <span style="flex-basis:100%;height:0"></span>
+            <span>Garder au maximum</span>
+            <input class="input input-sm" type="number" min="1" max="1000" data-max value="${S.versions?.max_versions ?? 2}" style="width:64px">
+            <span>versions par dossier</span></div></div>
+        <label class="switch"><input type="checkbox" data-versions ${S.versions?.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="switch-row">
         <div class="grow"><div class="title">Arrêter SyncFiles</div>
           <div class="sub">Coupe la synchronisation sur cette machine jusqu'au prochain lancement.</div></div>
         <button class="btn danger-solid" data-quit>${I.power} Arrêter</button>
@@ -1011,6 +1103,15 @@ function settingsDialog() {
   $("[data-autostart]", m.el).addEventListener("change", (e) =>
     run(() => api("POST", "/api/autostart", { enabled: e.target.checked }),
       e.target.checked ? "SyncFiles se lancera au démarrage" : "Lancement au démarrage désactivé"));
+  const saveVersions = () => {
+    const enabled = $("[data-versions]", m.el).checked;
+    $("[data-every-row]", m.el).hidden = !enabled;
+    const every_minutes = Math.round(Number($("[data-every]", m.el).value) * Number($("[data-unit]", m.el).value));
+    const max_versions = Math.round(Number($("[data-max]", m.el).value));
+    run(() => api("POST", "/api/settings/versions", { enabled, every_minutes, max_versions }),
+      enabled ? `Versions enregistrées ${everyLabel(every_minutes)}, ${max_versions} au maximum` : "Versions automatiques désactivées");
+  };
+  ["[data-versions]", "[data-every]", "[data-unit]", "[data-max]"].forEach((sel) => $(sel, m.el).addEventListener("change", saveVersions));
   $("[data-rename]", m.el).addEventListener("click", () => { m.close(); actions.rename(); });
   $("[data-quit]", m.el).addEventListener("click", () => { m.close(); actions.quit(); });
 }
@@ -1062,6 +1163,7 @@ const actions = {
   },
   "control-request": (d) => controlRequestDialog(d.id),
   "control-code": () => controlCodeDialog(),
+  desktop: (d) => remoteDesktopDialog(d.id),
   "remote-pause": (d) => run(() => api("POST", `/api/devices/${encodeURIComponent(d.device)}/pause`, { folder_id: d.folder, paused: d.paused === "1" }),
     d.paused === "1" ? "Mis en pause sur l'autre machine" : "Repris sur l'autre machine"),
   "control-respond": (d) => run(() => api("POST", `/api/devices/${encodeURIComponent(d.id)}/control/respond`, { accept: d.accept === "1" }), d.accept === "1" ? "Prise de main accordée" : null),

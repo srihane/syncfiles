@@ -54,6 +54,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/me", post(set_name))
         .route("/api/quit", post(quit))
         .route("/api/autostart", post(set_autostart))
+        .route("/api/settings/versions", post(set_versions))
         .route("/api/browse", get(browse))
         .route("/api/folders", post(add_folder))
         .route("/api/folders/:id", post(update_folder).delete(remove_folder))
@@ -75,6 +76,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/devices/:id/accept", post(remote_accept))
         .route("/api/devices/:id/pause", post(remote_pause))
         .route("/api/control/code", post(control_code))
+        .route("/api/devices/:id/desktop", post(remote_desktop))
         .route("/api/pairings/:id", post(respond_pairing))
         .route("/api/invitations/accept", post(accept_invitation))
         .route("/api/invitations/decline", post(decline_invitation))
@@ -139,6 +141,18 @@ struct AutostartBody {
 
 async fn set_autostart(State(app): AppState, Json(b): Json<AutostartBody>) -> ApiResult {
     app.set_autostart(b.enabled)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct VersionsBody {
+    enabled: bool,
+    every_minutes: Option<u32>,
+    max_versions: Option<u32>,
+}
+
+async fn set_versions(State(app): AppState, Json(b): Json<VersionsBody>) -> ApiResult {
+    app.set_versions(b.enabled, b.every_minutes, b.max_versions)?;
     ok()
 }
 
@@ -372,6 +386,26 @@ struct ControlBody {
 async fn request_control(State(app): AppState, Path(id): Path<String>, b: Option<Json<ControlBody>>) -> ApiResult {
     app.request_control(&id, b.unwrap_or_default().0.code)?;
     ok()
+}
+
+#[derive(Deserialize)]
+struct DesktopBody {
+    method: crate::remote_desktop::Method,
+    #[serde(default)]
+    rustdesk_id: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+/// Ouvre le bureau à distance ; pour SSH, renvoie seulement la commande à taper.
+async fn remote_desktop(State(app): AppState, Path(id): Path<String>, Json(b): Json<DesktopBody>) -> ApiResult {
+    let ip = app.device_ip(&id).ok_or_else(|| anyhow::anyhow!("Adresse de cette machine inconnue"))?;
+    if b.method == crate::remote_desktop::Method::Ssh {
+        return Ok(Json(json!({ "command": crate::remote_desktop::ssh_command(ip, b.user.as_deref()), "address": ip.to_canonical() })));
+    }
+    let app2 = app.clone();
+    let message = tokio::task::spawn_blocking(move || app2.open_remote_desktop(&id, b.method, b.rustdesk_id.as_deref())).await??;
+    Ok(Json(json!({ "message": message, "address": ip.to_canonical() })))
 }
 
 async fn control_code(State(app): AppState) -> ApiResult {

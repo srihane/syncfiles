@@ -241,20 +241,32 @@ impl Store {
         Ok(Some(summary))
     }
 
-    /// Fait le ménage : les points automatiques sont tous gardés pendant `HOURLY_HOURS`,
-    /// puis un seul par jour (le dernier) ; au-delà de `keep_days`, plus rien
-    /// (sauf le plus récent). Supprime ensuite les blocs que plus aucun point n'utilise.
-    pub fn prune(&self, keep_days: u32) -> Result<()> {
+    /// Fait le ménage. Avec `max_auto` : seuls les `max_auto` points automatiques les plus récents
+    /// sont gardés. Sans : ils sont tous gardés pendant `HOURLY_HOURS`, puis un seul par jour (le dernier).
+    /// Les points manuels et « avant restauration » ne comptent pas dans le maximum.
+    /// Au-delà de `keep_days`, plus rien (sauf le plus récent de tous).
+    /// Supprime ensuite les blocs que plus aucun point n'utilise.
+    pub fn prune(&self, keep_days: u32, max_auto: Option<u32>) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let limit = now - i64::from(keep_days) * 86_400;
         let hourly = now - HOURLY_HOURS * 3600;
         let mut days = HashSet::new();
+        let mut autos = 0u32;
         let mut removed = false;
         for (i, s) in self.list().iter().enumerate() {
             let day = chrono::DateTime::from_timestamp(s.time, 0).map(|t| t.with_timezone(&chrono::Local).date_naive());
             // `list` va du plus récent au plus ancien : le premier point vu pour un jour est le dernier de ce jour.
             let first_of_day = days.insert(day);
-            let drop = i > 0 && (s.time < limit || (s.kind == AUTO && s.time < hourly && !first_of_day));
+            let too_many = if s.kind == AUTO {
+                autos += 1;
+                match max_auto {
+                    Some(max) => autos > max.max(1),
+                    None => s.time < hourly && !first_of_day,
+                }
+            } else {
+                false
+            };
+            let drop = i > 0 && (s.time < limit || too_many);
             if drop {
                 let _ = fs::remove_file(self.manifests().join(format!("{}.bin", s.id)));
                 let _ = fs::remove_file(self.manifests().join(format!("{}.json", s.id)));
@@ -462,7 +474,7 @@ mod tests {
         fs::write(root.join("a.txt"), "un").unwrap();
         let store = Store::new(tmp.path(), "f");
         let s = store.create(&root, &state(&root), MANUAL).unwrap().unwrap();
-        store.prune(0).unwrap();
+        store.prune(0, None).unwrap();
         assert_eq!(store.list().len(), 1);
         let m = store.load(&s.id).unwrap();
         fs::remove_file(root.join("a.txt")).unwrap();
@@ -495,7 +507,7 @@ mod tests {
         let recent_a = point("4", AUTO, now - 5 * 3600);
         let recent_b = point("5", AUTO, now - 3600);
 
-        store.prune(30).unwrap();
+        store.prune(30, None).unwrap();
         let kept: HashSet<String> = store.list().into_iter().map(|s| s.id).collect();
         // Récents : tous gardés ; il y a 3 jours : le dernier automatique + le manuel ; trop vieux : supprimé.
         for id in [&recent_a, &recent_b, &evening, &manual] {
@@ -506,5 +518,35 @@ mod tests {
         let m = store.load(&evening).unwrap();
         store.restore(&m, &root, &state(&root)).unwrap();
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"3");
+    }
+
+    #[test]
+    fn prune_keeps_at_most_n_automatic_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("d");
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::new(tmp.path(), "f");
+        let now = chrono::Utc::now().timestamp();
+        let point = |content: &str, kind: &str, time: i64| {
+            fs::write(root.join("a.txt"), content).unwrap();
+            let mut s = store.create(&root, &state(&root), kind).unwrap().unwrap();
+            s.time = time;
+            fs::write(store.manifests().join(format!("{}.json", s.id)), serde_json::to_vec(&s).unwrap()).unwrap();
+            s.id
+        };
+        let a1 = point("1", AUTO, now - 5 * 3600);
+        let manual = point("2", MANUAL, now - 4 * 3600);
+        let a2 = point("3", AUTO, now - 3 * 3600);
+        let before = point("4", BEFORE_RESTORE, now - 2 * 3600);
+        let a3 = point("5", AUTO, now - 3600);
+
+        store.prune(30, Some(2)).unwrap();
+        let kept: HashSet<String> = store.list().into_iter().map(|s| s.id).collect();
+        // Les 2 automatiques les plus récents, plus les points manuels et « avant restauration ».
+        for id in [&a3, &a2, &manual, &before] {
+            assert!(kept.contains(id), "{id} aurait dû être gardé");
+        }
+        assert!(!kept.contains(&a1));
+        assert_eq!(kept.len(), 4);
     }
 }
