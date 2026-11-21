@@ -406,3 +406,8 @@ button.chip.on { cursor: pointer; font: inherit; font-size: inherit; }
 button.chip.on:hover { filter: brightness(0.97); }
 .chip.on .soft { color: inherit; display: inline-flex; align-items: center; gap: 4px; }
 .section-head > .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Règle de conflit sous les machines d'un dossier */
+.rules { flex-basis: 100%; display: grid; gap: 2px; margin-top: 4px; }
+.rule { font-size: 13px; color: var(--muted); }
+.rule strong { color: var(--text); font-weight: 600; }

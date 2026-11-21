@@ -29,14 +29,25 @@ const I = {
   radar: svg('<path d="M5 12a7 7 0 0 1 14 0M8.5 12a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="12" r="1"/><path d="M12 13v7"/>'),
 };
 
-const POLICIES = [
-  ["keep_both", "Garder les deux", "Aucune perte : l'autre version est conservée sous un nom « sync-conflict »."],
-  ["newest", "La plus récente gagne", "La version modifiée en dernier remplace l'autre."],
-  ["prefer_local", "Cette machine gagne", "La version de cette machine est toujours prioritaire."],
-  ["prefer_remote", "L'autre machine gagne", "La version de l'autre machine est toujours prioritaire."],
-  ["ask", "Me demander", "Vous choisissez vous-même à chaque conflit."],
-];
-const policyName = (p) => (POLICIES.find((x) => x[0] === p) || [, p])[1];
+// Les règles « prefer_local / prefer_remote » sont vues depuis cette machine : on affiche toujours
+// le NOM de la machine qui gagne, pour qu'il n'y ait pas de doute sur « cette » ou « l'autre ».
+const myName = () => S?.me?.name || "Cette machine";
+const POLICY_IDS = ["keep_both", "newest", "prefer_local", "prefer_remote", "ask"];
+
+/** Titre et explication d'une règle ; `peer` : nom de l'autre machine (si connu). */
+function policyInfo(id, peer) {
+  const other = peer ? `« ${esc(peer)} »` : "L'autre machine";
+  return {
+    keep_both: ["Garder les deux", "Aucune perte : l'autre version est conservée sous un nom « sync-conflict »."],
+    newest: ["La plus récente gagne", "La version modifiée en dernier remplace l'autre."],
+    prefer_local: [`« ${esc(myName())} » gagne`, "Cette machine : sa version est toujours prioritaire."],
+    prefer_remote: [`<span data-peer-name>${other}</span> gagne`, "L'autre machine : sa version est toujours prioritaire."],
+    ask: ["Me demander", "Vous choisissez vous-même à chaque conflit."],
+  }[id] || [esc(id), ""];
+}
+
+/** La règle en une phrase, en HTML : « « macbook » gagne », « La plus récente gagne »… */
+const policyName = (p, peer) => policyInfo(p, peer)[0];
 
 // --- Utilitaires ---------------------------------------------------------------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -215,7 +226,7 @@ function renderRequests() {
     out.push(`<div class="request">
       <div class="r-icon">${I.share}</div>
       <div class="grow"><div class="r-title">« ${esc(inv.device_name)} » partage le dossier « ${esc(inv.label)} » avec vous</div>
-        <div class="r-sub">En cas de conflit : ${esc(policyName(inv.policy))}</div></div>
+        <div class="r-sub">En cas de conflit : ${policyName(inv.policy, inv.device_name)}</div></div>
       <div class="actions">
         <button class="btn" data-action="inv-decline" data-device="${esc(inv.device_id)}" data-folder="${esc(inv.folder_id)}">Refuser</button>
         <button class="btn primary" data-action="inv-accept" data-device="${esc(inv.device_id)}" data-folder="${esc(inv.folder_id)}">Accepter…</button>
@@ -287,8 +298,10 @@ function renderFolders() {
     const links = f.links.map((l) => !l.accepted && hasControl(l.device_id)
       ? `<button class="chip on" data-action="remote-accept" data-folder="${f.id}" data-device="${esc(l.device_id)}" title="Vous avez la main sur cette machine">
           <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${I.hand} choisir l'emplacement…</span></button>`
-      : `<span class="chip" title="${esc(l.accepted ? "En cas de conflit : " + policyName(l.policy) : "Invitation en attente")}">
-        <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}<span class="soft">· ${l.accepted ? esc(policyName(l.policy)) : "invitée"}</span></span>`).join("");
+      : `<span class="chip" title="${l.online ? "En ligne" : "Hors ligne"}">
+        <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}${l.accepted ? "" : `<span class="soft">· invitée</span>`}</span>`).join("");
+    const rules = f.links.filter((l) => l.accepted).map((l) =>
+      `<div class="rule">Conflit avec « ${esc(l.name || "Machine")} » : <strong>${policyName(l.policy, l.name)}</strong></div>`).join("");
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
         <button data-action="versions" data-id="${f.id}">${I.history} Historique des versions</button>
@@ -311,7 +324,8 @@ function renderFolders() {
       </div>
       <div><div class="state ${cls}"><span class="dot"></span><span class="st-title">${esc(title)}</span> ${meta ? `<span class="meta">· ${esc(meta)}</span>` : ""}</div>
         ${pct !== undefined ? `<div class="progress" style="margin-top:10px"><div style="width:${pct}%"></div></div>` : ""}</div>
-      <div class="links">${links}<button class="chip add" data-action="share" data-id="${f.id}">${f.links.length ? "+" : "+ Partager"}</button></div>
+      <div class="links">${links}<button class="chip add" data-action="share" data-id="${f.id}">${f.links.length ? "+" : "+ Partager"}</button>
+        ${rules ? `<div class="rules">${rules}</div>` : ""}</div>
       ${menu}
     </article>`;
   });
@@ -407,8 +421,8 @@ const head = (title, sub, steps) => `<div class="modal-head"><div style="flex:1"
   ${steps ? `<div class="steps">${steps.map((on) => `<span class="${on ? "on" : ""}"></span>`).join("")}</div>` : ""}</div>
   <button class="icon-btn" data-close aria-label="Fermer">${I.x}</button></div>`;
 
-function policyOptions(name, current) {
-  return `<div class="options">${POLICIES.map(([id, title, desc]) => `
+function policyOptions(name, current, peer) {
+  return `<div class="options">${POLICY_IDS.map((id) => [id, ...policyInfo(id, peer)]).map(([id, title, desc]) => `
     <label class="option ${id === current ? "selected" : ""}">
       <input type="radio" name="${name}" value="${id}" ${id === current ? "checked" : ""}>
       <div><div class="o-title">${title}</div><div class="o-desc">${desc}</div></div>
@@ -513,7 +527,8 @@ function addFolderWizard() {
           <button class="btn primary" data-next>${S.devices.length ? (st.selected.size ? "Continuer" : "Passer") : "Créer le dossier"}</button></div>`;
     } else {
       body = `${head("En cas de conflit ?", "Si un même fichier est modifié sur deux machines en même temps.", steps())}
-        <div class="modal-body">${policyOptions("policy", st.policy)}</div>
+        <div class="modal-body">${policyOptions("policy", st.policy,
+          st.selected.size === 1 ? S.devices.find((d) => st.selected.has(d.id))?.name : null)}</div>
         <div class="modal-foot"><button class="btn left" data-back>Retour</button><button class="btn primary" data-create>Créer le dossier</button></div>`;
     }
     $("[data-content]", m.el).innerHTML = body;
@@ -582,7 +597,7 @@ function shareDialog(folderId) {
   const others = S.devices.filter((d) => !linked.has(d.id));
   const current = f.links.map((l) => `<div class="row" style="padding:10px 0">
       <div class="avatar">${I.laptop}<span class="dot ${l.online ? "on" : ""}"></span></div>
-      <div class="grow"><div class="title">${esc(l.name)}</div><div class="sub">${l.accepted ? "En cas de conflit : " + esc(policyName(l.policy)) : "Invitation en attente"}</div></div>
+      <div class="grow"><div class="title">${esc(l.name)}</div><div class="sub">${l.accepted ? "En cas de conflit : " + policyName(l.policy, l.name) : "Invitation en attente"}</div></div>
       <button class="btn ghost" data-edit="${esc(l.device_id)}">Règle</button>
       <button class="btn ghost danger" data-unlink="${esc(l.device_id)}">Retirer</button></div>`).join("");
   const m = modal(`${head(`Partager « ${esc(f.label)} »`, "Choisissez une machine et ce qui se passe en cas de conflit.")}
@@ -590,11 +605,15 @@ function shareDialog(folderId) {
       ${current ? `<div class="field"><label>Déjà partagé avec</label><div>${current}</div></div>` : ""}
       ${others.length ? `<div class="field"><label>Ajouter une machine</label>
           <select class="input" data-device>${others.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}${d.online ? "" : " (hors ligne)"}</option>`).join("")}</select></div>
-        <div class="field"><label>En cas de conflit</label>${policyOptions("policy", "keep_both")}</div>`
+        <div class="field"><label>En cas de conflit</label>${policyOptions("policy", "keep_both", others[0].name)}</div>`
       : (S.devices.length ? "" : `<div class="list-empty" style="padding:0">Associez d'abord une machine dans l'onglet « Machines ».</div>`)}
     </div>
     <div class="modal-foot"><button class="btn" data-close>Fermer</button>${others.length ? `<button class="btn primary" data-share>Envoyer l'invitation</button>` : ""}</div>`);
   bindOptions(m.el);
+  $("[data-device]", m.el)?.addEventListener("change", (e) => {
+    const d = others.find((x) => x.id === e.target.value);
+    m.el.querySelectorAll("[data-peer-name]").forEach((el) => { el.textContent = `« ${d.name} »`; });
+  });
   m.el.addEventListener("click", async (e) => {
     const un = e.target.closest("[data-unlink]");
     const ed = e.target.closest("[data-edit]");
@@ -616,7 +635,7 @@ function shareDialog(folderId) {
 
 function editPolicy(folderId, link) {
   const m = modal(`${head("Règle en cas de conflit", `Avec « ${esc(link.name)} ». L'autre machine est mise à jour automatiquement.`)}
-    <div class="modal-body">${policyOptions("policy", link.policy)}</div>
+    <div class="modal-body">${policyOptions("policy", link.policy, link.name)}</div>
     <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-save>Enregistrer</button></div>`);
   bindOptions(m.el);
   $("[data-save]", m.el).addEventListener("click", async () => {
@@ -636,7 +655,7 @@ function acceptInvitation(deviceId, folderId) {
           <div class="input-row"><input class="input" data-path value="~/${esc(inv.label)}"><button class="btn" data-browse>Parcourir…</button></div>
           <span class="hint">Si le dossier contient déjà des fichiers, ils seront fusionnés.</span></div>
         ${versionsField("")}`}
-      <div class="field"><label>En cas de conflit</label>${policyOptions("policy", inv.policy)}
+      <div class="field"><label>En cas de conflit</label>${policyOptions("policy", inv.policy, inv.device_name)}
         <span class="hint">Proposé par « ${esc(inv.device_name)} » — vous pouvez le changer.</span></div>
     </div>
     <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-accept>Accepter</button></div>`);

@@ -464,12 +464,14 @@ syncfiles resume Compta           # envoie la version restaurée aux autres mach
 
 Choisies à chaque partage (dossier ↔ machine), modifiables ensuite (interface : Partager → Règle ; ligne de commande : `syncfiles folder share <dossier> <machine> --policy …`). L'autre machine est mise à jour automatiquement.
 
+L'interface et `syncfiles folder list` affichent toujours **le nom de la machine qui gagne** (ex. « Conflit avec « DESKTOP-DKDGA77 » : « macbook-pro » gagne »). Les deux machines montrent donc le même gagnant.
+
 | Interface | `--policy` | Effet |
 |---|---|---|
 | Garder les deux | `keep-both` | La version perdante devient `fichier.sync-conflict-AAAAMMJJ-HHMMSS-XXXX.ext` |
 | La plus récente gagne | `newest` | La version modifiée en dernier remplace l'autre |
-| Cette machine gagne | `prefer-local` | La version de cette machine est toujours prioritaire |
-| L'autre machine gagne | `prefer-remote` | La version de l'autre machine est toujours prioritaire |
+| « *nom de cette machine* » gagne | `prefer-local` | La version de la machine où vous faites le réglage est toujours prioritaire |
+| « *nom de l'autre machine* » gagne | `prefer-remote` | La version de la machine avec qui le dossier est partagé est toujours prioritaire |
 | Me demander | `ask` | Le conflit s'affiche dans l'interface avec « Garder la mienne / l'autre / les deux » (`syncfiles status` le signale) |
 
 Une modification l'emporte toujours sur une suppression concurrente (avec « Garder les deux » et « La plus récente gagne »).

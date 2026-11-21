@@ -234,9 +234,9 @@ enum Policy {
     KeepBoth,
     /// La plus récente gagne
     Newest,
-    /// Cette machine gagne
+    /// Cette machine (celle où vous tapez la commande) gagne
     PreferLocal,
-    /// L'autre machine gagne
+    /// L'autre machine (celle avec qui le dossier est partagé) gagne
     PreferRemote,
     /// Me demander (dans l'interface)
     Ask,
@@ -254,14 +254,15 @@ impl Policy {
     }
 }
 
-fn policy_label(p: &str) -> &'static str {
+/// La règle de conflit en clair, en nommant la machine qui gagne (`me` : cette machine, `peer` : l'autre).
+fn policy_label(p: &str, me: &str, peer: &str) -> String {
     match p {
-        "keep_both" => "garder les deux",
-        "newest" => "la plus récente gagne",
-        "prefer_local" => "cette machine gagne",
-        "prefer_remote" => "l'autre machine gagne",
-        "ask" => "me demander",
-        _ => "?",
+        "keep_both" => "les deux versions sont gardées".into(),
+        "newest" => "la plus récente gagne".into(),
+        "prefer_local" => format!("« {me} » gagne (cette machine)"),
+        "prefer_remote" => format!("« {peer} » gagne"),
+        "ask" => "vous choisissez à chaque fois".into(),
+        _ => "?".into(),
     }
 }
 
@@ -836,7 +837,7 @@ fn print_requests(st: &Value) {
     for i in arr(&st["invitations"]) {
         lines.push(format!(
             "  « {} » partage le dossier « {} » (conflits : {})\n      → syncfiles invite accept \"{}\" --path <chemin>   |   syncfiles invite refuse \"{}\"",
-            s(&i["device_name"]), s(&i["label"]), policy_label(s(&i["policy"])), s(&i["label"]), s(&i["label"])
+            s(&i["device_name"]), s(&i["label"]), policy_label(s(&i["policy"]), s(&st["me"]["name"]), s(&i["device_name"])), s(&i["label"]), s(&i["label"])
         ));
     }
     if !lines.is_empty() {
@@ -975,7 +976,7 @@ fn folder_cmd(cli: &Cli, c: &FolderCmd) -> Result<()> {
                 println!("{}  —  {}{}", s(&f["label"]), s(&f["path"]), if f["paused"].as_bool() == Some(true) { "  (en pause)" } else { "" });
                 println!("    identifiant : {}", s(&f["id"]));
                 for l in arr(&f["links"]) {
-                    let state = if l["accepted"].as_bool() == Some(true) { format!("conflits : {}", policy_label(s(&l["policy"]))) } else { "invitation en attente".into() };
+                    let state = if l["accepted"].as_bool() == Some(true) { format!("en cas de conflit : {}", policy_label(s(&l["policy"]), s(&st["me"]["name"]), s(&l["name"]))) } else { "invitation en attente".into() };
                     println!("    {} {:<20} {state}", if l["online"].as_bool() == Some(true) { "●" } else { "○" }, s(&l["name"]));
                 }
             }
@@ -1004,10 +1005,11 @@ fn folder_cmd(cli: &Cli, c: &FolderCmd) -> Result<()> {
         }
         FolderCmd::Share { dossier, machine, policy, place } => {
             let f = find_folder(cli, dossier)?;
-            let d = find_device(&state(cli)?, machine)?;
+            let st = state(cli)?;
+            let d = find_device(&st, machine)?;
             let (fid, did) = (s(&f["id"]), s(&d["id"]));
             api(cli, "POST", &format!("/api/folders/{fid}/share"), serde_json::json!({ "device_id": did, "policy": policy.api() }), SHORT)?;
-            println!("« {} » partagé avec « {} » (conflits : {}).", s(&f["label"]), s(&d["name"]), policy_label(policy.api()));
+            println!("« {} » partagé avec « {} » (conflits : {}).", s(&f["label"]), s(&d["name"]), policy_label(policy.api(), s(&st["me"]["name"]), s(&d["name"])));
             match place {
                 Some(p) => {
                     api(cli, "POST", &format!("/api/devices/{}/accept", enc(did)), serde_json::json!({ "folder_id": fid, "path": p }), Duration::from_secs(70))?;
@@ -1079,7 +1081,7 @@ fn invite_cmd(cli: &Cli, c: &InviteCmd) -> Result<()> {
             for i in &inv {
                 println!(
                     "  « {} » de « {} » — conflits : {}   (identifiant {})",
-                    s(&i["label"]), s(&i["device_name"]), policy_label(s(&i["policy"])), s(&i["folder_id"])
+                    s(&i["label"]), s(&i["device_name"]), policy_label(s(&i["policy"]), s(&st["me"]["name"]), s(&i["device_name"])), s(&i["folder_id"])
                 );
             }
             Ok(())
