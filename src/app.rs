@@ -92,7 +92,7 @@ pub struct PendingConflict {
 pub struct Folder {
     pub id: String,
     /// Sérialise scans, téléchargements et résolutions de conflits sur un dossier.
-    op: tokio::sync::Mutex<()>,
+    op: Arc<tokio::sync::Mutex<()>>,
     pub index: Mutex<Index>,
     /// Index annoncé par chaque machine : device_id → chemin → entrée.
     pub remote: Mutex<HashMap<String, HashMap<String, FileInfo>>>,
@@ -123,6 +123,14 @@ impl Peer {
 
     pub fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
+    }
+
+    fn send_policy(&self, folder_id: &str, link: &FolderLink) {
+        self.send(Msg::PolicyUpdate {
+            folder_id: folder_id.into(),
+            policy: link.policy.mirrored(),
+            revision: link.policy_revision,
+        });
     }
 
     pub async fn request(&self, folder_id: &str, path: &str, offset: u64, size: u32) -> Result<Vec<u8>> {
@@ -170,6 +178,7 @@ pub struct App {
     pub rediscover: Notify,
     pub mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     pub events: broadcast::Sender<()>,
+    pub(crate) updates: crate::update::Updates,
     pub acceptor: TlsAcceptor,
     pub connector: TlsConnector,
     sync_port: AtomicU16,
@@ -272,6 +281,7 @@ impl App {
             rediscover: Notify::new(),
             mdns: Mutex::new(None),
             events,
+            updates: Default::default(),
             acceptor,
             connector,
             sync_port: AtomicU16::new(sync_port),
@@ -301,6 +311,7 @@ impl App {
                 .with_context(|| format!("port de l'interface {} indisponible", opts.ui_port))?;
             app.ui_port.store(listener.local_addr()?.port(), Ordering::Relaxed);
             tokio::spawn(crate::web::serve(app.clone(), listener));
+            tokio::spawn(crate::update::periodic_check(app.clone()));
         }
         Ok(app)
     }
@@ -436,11 +447,22 @@ impl App {
 
     /// Arrête le processus juste après avoir répondu à la requête en cours.
     pub fn quit(&self) {
+        self.quit_after_operations(Vec::new());
+    }
+
+    pub(crate) fn lock_for_update(&self) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+        self.folders.lock().values().map(|f| {
+            f.op.clone().try_lock_owned().map_err(|_| anyhow!("Une opération est en cours. Réessayez lorsque les dossiers seront à jour."))
+        }).collect()
+    }
+
+    pub(crate) fn quit_after_operations(&self, guards: Vec<tokio::sync::OwnedMutexGuard<()>>) {
         info!("arrêt demandé");
         for p in self.peers.lock().values() {
             p.close.notify_one();
         }
-        tokio::spawn(async {
+        tokio::spawn(async move {
+            let _guards = guards;
             tokio::time::sleep(Duration::from_millis(300)).await;
             std::process::exit(0);
         });
@@ -667,6 +689,13 @@ impl App {
         for f in folders {
             let Some(link) = f.link(&peer.id) else { continue };
             if link.accepted {
+                // Ne pas appliquer une nouvelle règle à l'index de la connexion précédente.
+                if let Some(folder) = self.folder(&f.id) {
+                    folder.remote.lock().remove(&peer.id);
+                }
+                if link.policy_revision != 0 {
+                    peer.send_policy(&f.id, link);
+                }
                 self.send_index(peer, &f.id);
             } else {
                 peer.send(Msg::ShareOffer { folder_id: f.id.clone(), label: f.label.clone(), policy: link.policy.mirrored() });
@@ -751,7 +780,9 @@ impl App {
                     self.send_index(peer, &folder_id);
                 } else {
                     let mut inv = self.invitations.lock();
-                    if !inv.iter().any(|i| i.device_id == peer.id && i.folder_id == folder_id) {
+                    if let Some(i) = inv.iter_mut().find(|i| i.device_id == peer.id && i.folder_id == folder_id) {
+                        i.policy = policy;
+                    } else {
                         inv.push(Invitation { device_id: peer.id.clone(), device_name: peer.name.clone(), folder_id, label, policy });
                     }
                 }
@@ -782,17 +813,26 @@ impl App {
                 }
                 self.emit();
             }
-            Msg::PolicyUpdate { folder_id, policy } => {
-                if let Some(l) = self
-                    .config
-                    .lock()
-                    .folder_mut(&folder_id)
-                    .and_then(|f| f.links.iter_mut().find(|l| l.device_id == peer.id))
-                {
-                    l.policy = policy;
+            Msg::PolicyUpdate { folder_id, policy, revision } => {
+                let mut config = self.config.lock();
+                let Some(link) = config.folder_mut(&folder_id).and_then(|f| f.links.iter_mut().find(|l| l.device_id == peer.id)) else {
+                    return;
+                };
+                // À révision égale, les deux machines choisissent le même côté.
+                // Une mise à jour sans révision vient d'une ancienne version, en direct.
+                if revision != 0 && (revision < link.policy_revision
+                    || (revision == link.policy_revision && (policy == link.policy || peer.id < self.identity.id))) {
+                    return;
                 }
+                let changed = link.policy != policy;
+                link.policy = policy;
+                link.policy_revision = revision;
+                drop(config);
                 self.save_config();
-                self.emit();
+                if changed {
+                    self.schedule_pull(&folder_id, &peer.id);
+                    self.emit();
+                }
             }
             Msg::Index { folder_id, files, reset } => {
                 if !self.folder_cfg(&folder_id).is_some_and(|f| f.link(&peer.id).is_some()) {
@@ -1095,7 +1135,7 @@ impl App {
         let (files, bytes) = index.stats();
         let folder = Arc::new(Folder {
             id: cfg.id.clone(),
-            op: tokio::sync::Mutex::new(()),
+            op: Default::default(),
             index: Mutex::new(index),
             remote: Default::default(),
             status: Mutex::new(FolderStatus { state: "idle".into(), files, bytes, ..Default::default() }),
@@ -1736,29 +1776,46 @@ impl App {
         }
     }
 
-    pub fn share_folder(&self, folder_id: &str, device_id: &str, policy: ConflictPolicy) -> Result<()> {
-        if !self.is_trusted(device_id) {
+    pub fn share_folder(self: &Arc<Self>, folder_id: &str, device_id: &str, policy: ConflictPolicy) -> Result<()> {
+        self.update_share(folder_id, device_id, policy, None)
+    }
+
+    pub fn update_share(self: &Arc<Self>, folder_id: &str, device_id: &str, policy: ConflictPolicy, previous: Option<ConflictPolicy>) -> Result<()> {
+        let mut config = self.config.lock();
+        if config.device(device_id).is_none() {
             bail!("Machine inconnue");
         }
-        let (label, accepted) = {
-            let mut c = self.config.lock();
-            let f = c.folder_mut(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
-            let accepted = match f.links.iter_mut().find(|l| l.device_id == device_id) {
-                Some(l) => {
+        let mut next = config.clone();
+        let f = next.folder_mut(folder_id).ok_or_else(|| anyhow!("Dossier introuvable"))?;
+        // Une fenêtre restée ouverte ne doit ni recréer un partage ni écraser un choix distant.
+        if let Some(expected) = previous {
+            if f.link(device_id).map(|l| l.policy) != Some(expected) {
+                bail!("Ce partage a changé. Rouvrez la règle pour voir le réglage actuel.");
+            }
+        }
+        let link = match f.links.iter_mut().find(|l| l.device_id == device_id) {
+            Some(l) => {
+                if l.accepted {
+                    l.change_policy(policy);
+                } else {
                     l.policy = policy;
-                    l.accepted
                 }
-                None => {
-                    f.links.push(FolderLink { device_id: device_id.into(), policy, accepted: false });
-                    false
-                }
-            };
-            (f.label.clone(), accepted)
+                l.clone()
+            }
+            None => {
+                let link = FolderLink { device_id: device_id.into(), policy, policy_revision: 0, accepted: false };
+                f.links.push(link.clone());
+                link
+            }
         };
-        self.save_config();
+        let label = f.label.clone();
+        next.save(&self.opts.home)?;
+        *config = next;
+        drop(config);
         if let Some(p) = self.peer(device_id) {
-            if accepted {
-                p.send(Msg::PolicyUpdate { folder_id: folder_id.into(), policy: policy.mirrored() });
+            if link.accepted {
+                p.send_policy(folder_id, &link);
+                self.schedule_pull(folder_id, device_id);
             } else {
                 p.send(Msg::ShareOffer { folder_id: folder_id.into(), label, policy: policy.mirrored() });
             }
@@ -1784,11 +1841,14 @@ impl App {
             .cloned()
             .ok_or_else(|| anyhow!("Invitation introuvable"))?;
         let policy = policy.unwrap_or(inv.policy);
-        let link = FolderLink { device_id: device_id.into(), policy, accepted: true };
+        let mut link = FolderLink { device_id: device_id.into(), policy, policy_revision: 0, accepted: true };
+        if policy != inv.policy {
+            link.change_policy(policy);
+        }
         if let Some(existing) = self.folder_cfg(folder_id) {
             if let Some(f) = self.config.lock().folder_mut(&existing.id) {
                 f.links.retain(|l| l.device_id != device_id);
-                f.links.push(link);
+                f.links.push(link.clone());
             }
             self.save_config();
         } else {
@@ -1800,7 +1860,7 @@ impl App {
                 bail!("Ce dossier est déjà synchronisé");
             }
             tokio::fs::create_dir_all(&path).await.context("Impossible de créer le dossier")?;
-            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, snapshot_days: 30, snapshot_dir: None, links: vec![link] };
+            let cfg = FolderConfig { id: folder_id.into(), label: inv.label.clone(), path, mode: FolderMode::SendReceive, paused: false, snapshot_days: 30, snapshot_dir: None, links: vec![link.clone()] };
             self.config.lock().folders.push(cfg.clone());
             self.save_config();
             self.start_folder(&cfg);
@@ -1809,7 +1869,7 @@ impl App {
         if let Some(p) = self.peer(device_id) {
             p.send(Msg::ShareAccepted { folder_id: folder_id.into() });
             if policy != inv.policy {
-                p.send(Msg::PolicyUpdate { folder_id: folder_id.into(), policy: policy.mirrored() });
+                p.send_policy(folder_id, &link);
             }
             self.send_index(&p, folder_id);
         }
@@ -1945,7 +2005,7 @@ impl App {
                     let side = |x: &FileInfo| json!({ "size": x.size, "mtime": x.mtime / 1_000_000, "deleted": x.deleted });
                     conflicts.push(json!({
                         "folder_id": f.id, "folder": f.label, "path": c.path,
-                        "peer": self.device_name(&c.peer_id), "local": side(&c.local), "remote": side(&c.remote),
+                        "peer_id": c.peer_id, "peer": self.device_name(&c.peer_id), "local": side(&c.local), "remote": side(&c.remote),
                     }));
                 }
             }
@@ -1954,6 +2014,7 @@ impl App {
         let my_ip = local_ip_address::local_ip().ok().map(|ip| format!("{ip}:{}", self.sync_port()));
         json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "update": self.updates.status.lock().clone(),
             "me": { "id": self.identity.id, "name": config.name, "address": my_ip },
             "home": directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()),
             "autostart": crate::autostart::is_enabled(),

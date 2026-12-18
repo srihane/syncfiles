@@ -45,6 +45,12 @@ enum Cmd {
     Status,
     /// Ouvre l'interface dans le navigateur
     Open,
+    /// Vérifie la dernière version stable sur GitHub
+    Update {
+        /// Installe la version proposée et redémarre le service
+        #[arg(long)]
+        install: bool,
+    },
     /// Active ou désactive le lancement à l'ouverture de session
     Autostart {
         #[arg(value_enum)]
@@ -373,6 +379,7 @@ fn main() {
         Some(Cmd::Stop) => stop(&cli),
         Some(Cmd::Status) => status(&cli),
         Some(Cmd::Open) => open(&cli),
+        Some(Cmd::Update { install }) => update(&cli, install),
         Some(Cmd::Autostart { action }) => set_autostart(&cli, action),
         Some(Cmd::Pause { ref dossier }) => set_paused(&cli, dossier, true),
         Some(Cmd::Resume { ref dossier }) => set_paused(&cli, dossier, false),
@@ -559,6 +566,25 @@ fn human_bytes(n: u64) -> String {
     if i == 0 { format!("{n} o") } else { format!("{v:.1} {}", units[i]) }
 }
 
+fn update(cli: &Cli, install: bool) -> Result<()> {
+    let status = api(cli, "POST", "/api/update/check", serde_json::json!({}), Duration::from_secs(20))?;
+    if status["available"] != true {
+        println!("SyncFiles est à jour.");
+        return Ok(());
+    }
+    let version = s(&status["latest"]);
+    println!("SyncFiles {version} est disponible sur https://github.com/srihane/syncfiles/releases/tag/v{version}");
+    if status["installable"] != true {
+        println!("Installation manuelle nécessaire sur cette machine.");
+    } else if install {
+        api(cli, "POST", "/api/update/install", serde_json::json!({ "version": version }), Duration::from_secs(240))?;
+        println!("Mise à jour installée. Redémarrage de SyncFiles…");
+    } else {
+        println!("Pour l’installer, lancez syncfiles update --install.");
+    }
+    Ok(())
+}
+
 fn status(cli: &Cli) -> Result<()> {
     let autostart = if autostart::is_enabled() { "activé" } else { "désactivé" };
     let Some(s) = running_state(cli.ui_port) else {
@@ -568,6 +594,9 @@ fn status(cli: &Cli) -> Result<()> {
     };
     let str_of = |v: &Value| v.as_str().unwrap_or("").to_string();
     println!("● SyncFiles est en marche → {}", cli.url());
+    if s["update"]["available"] == true {
+        println!("  SyncFiles {} est disponible (syncfiles update).", str_of(&s["update"]["latest"]));
+    }
     println!("  Machine   : {} ({})", str_of(&s["me"]["name"]), str_of(&s["me"]["id"]));
     if let Some(addr) = s["me"]["address"].as_str() {
         println!("  Adresse   : {addr}");
@@ -812,6 +841,10 @@ fn init_logging(home: &Path) {
 
 fn run(cli: &Cli) -> Result<()> {
     let opts = cli.options();
+    // L'ancienne instance répond d'abord au navigateur, puis libère ses ports.
+    if std::env::var_os("SYNCFILES_RESTART").is_some() {
+        wait_until(Duration::from_secs(15), || running_state(cli.ui_port).is_none());
+    }
     init_logging(&opts.home);
     if running_state(cli.ui_port).is_some() {
         println!("SyncFiles est déjà lancé → {}", cli.url());

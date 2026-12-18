@@ -46,7 +46,17 @@ cargo build --release
 ./target/release/syncfiles            # lance en arrière-plan et ouvre l'interface
 ```
 
-Les exécutables tout prêts (Windows, macOS universel, Linux x64) sont publiés dans les *Releases* GitHub.
+Les exécutables tout prêts (Windows, macOS universel, Linux x64) sont publiés dans les [Releases GitHub](https://github.com/srihane/syncfiles/releases/latest).
+
+### Mettre à jour SyncFiles
+
+À partir de la version 0.10.0, SyncFiles vérifie la dernière version stable sur GitHub au démarrage puis toutes les 12 heures. Si une version plus récente est disponible, cliquez sur **Mettre à jour…**, puis sur **Installer et redémarrer**. Vous pouvez aussi choisir **Plus tard** et revenir dans **Réglages → Mises à jour**. Chaque machine se met à jour séparément.
+
+La vérification contacte GitHub sans jeton et sans envoyer les noms ou le contenu de vos dossiers. Si GitHub est inaccessible, la synchronisation continue. Pour désactiver les vérifications automatiques, définissez la variable d’environnement `SYNCFILES_NO_UPDATE_CHECK=1` avant de lancer le service.
+
+Après confirmation, SyncFiles contrôle la taille et l’empreinte SHA-256 publiées par GitHub et vérifie que les dossiers sont libres avant de remplacer l’application. Si une opération est en cours, réessayez une fois celle-ci terminée. En cas de droits insuffisants, utilisez le lien de téléchargement manuel. Les versions antérieures à la 0.10.0 nécessitent une première installation manuelle.
+
+### Commandes de base
 
 | Commande | Rôle |
 |---|---|
@@ -54,6 +64,8 @@ Les exécutables tout prêts (Windows, macOS universel, Linux x64) sont publiés
 | `syncfiles stop` | Arrête le service |
 | `syncfiles status` | État complet : dossiers, machines, prises de main, **demandes en attente** |
 | `syncfiles open` | Ouvre l'interface dans le navigateur |
+| `syncfiles update` | Vérifie la dernière version stable sur GitHub |
+| `syncfiles update --install` | Installe la mise à jour disponible et redémarre le service local |
 | `syncfiles run` | Lance au premier plan, journaux dans le terminal (débogage, service systemd) |
 
 En arrière-plan, les journaux sont écrits dans `syncfiles.log`, dans le dossier de configuration.
@@ -92,6 +104,7 @@ L'interface s'ouvre sur `http://localhost:8484`. Lancez SyncFiles sur une autre 
 2. Sur l'autre machine, vérifiez que le **code à 6 chiffres** est identique, puis cliquez sur **Accepter**.
 3. **Dossiers** → **Ajouter un dossier** → choisissez le dossier, les machines et la règle en cas de conflit.
 4. L'autre machine reçoit une invitation et choisit où placer le dossier. Pour le choisir vous-même à sa place, voir [Prendre la main](#4-prendre-la-main-sur-une-autre-machine).
+5. Pour changer la [règle de conflit](#9-règles-en-cas-de-conflit), cliquez sur **Modifier** en bas de la carte du dossier, choisissez la nouvelle règle et enregistrez.
 
 Les mêmes réglages existent dans l'interface : ⚙ **Réglages** (nom de la machine, lancement au démarrage) et ⏻ **Arrêter SyncFiles**.
 
@@ -308,6 +321,7 @@ Toutes les commandes ont une aide : `syncfiles <commande> --help`, par exemple `
 | `syncfiles status` | État : dossiers, machines, prises de main, demandes en attente et commande pour y répondre |
 | `syncfiles open` | Ouvre l'interface dans le navigateur |
 | `syncfiles autostart [on\|off]` | Lancement à l'ouverture de **session** (sur un serveur, préférez systemd ou une tâche planifiée : voir §7) |
+| `syncfiles update [--install]` | Vérifie la dernière version stable. Avec `--install`, installe la mise à jour et redémarre le service local. |
 
 ### Machines — `syncfiles device …`
 
@@ -497,7 +511,9 @@ syncfiles resume Compta           # envoie la version restaurée aux autres mach
 
 ## 9. Règles en cas de conflit
 
-Choisies à chaque partage (dossier ↔ machine), modifiables ensuite (interface : Partager → Règle ; ligne de commande : `syncfiles folder share <dossier> <machine> --policy …`). L'autre machine est mise à jour automatiquement.
+Depuis l’une ou l’autre machine, cliquez sur **Modifier** sur la ligne « Conflit avec… » du dossier, sélectionnez une règle et cliquez sur **Enregistrer**. Le menu **Partager → Règle** et la commande `syncfiles folder share <dossier> <machine> --policy …` restent disponibles.
+
+La règle concerne uniquement ce dossier et cette paire de machines. Elle s’applique aussi aux conflits en attente. L’autre machine la reçoit immédiatement si elle est en ligne, sinon à la reconnexion. Si les deux machines ont modifié la règle hors ligne, elles retiennent la modification ayant la date la plus récente. À date identique, l’identifiant des machines les départage.
 
 L'interface et `syncfiles folder list` affichent toujours **le nom de la machine qui gagne** (ex. « Conflit avec « DESKTOP-DKDGA77 » : « macbook-pro » gagne »). Les deux machines montrent donc le même gagnant.
 

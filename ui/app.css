@@ -280,6 +280,7 @@ h3.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
 .request .r-title { font-weight: 600; }
 .request .r-sub { color: var(--muted); font-size: 13px; }
 .request .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.release-link { color: var(--accent-hover); }
 .code {
   font: 600 22px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em;
   padding: 4px 12px; border-radius: 10px; background: var(--accent-soft); color: var(--accent);
@@ -408,9 +409,18 @@ button.chip.on:hover { filter: brightness(0.97); }
 .section-head > .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* Règle de conflit sous les machines d'un dossier */
-.rules { flex-basis: 100%; display: grid; gap: 2px; margin-top: 4px; }
-.rule { font-size: 13px; color: var(--muted); }
+.rules { flex-basis: 100%; min-width: 0; display: grid; gap: 6px; margin-top: 4px; }
+.rule {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px;
+  padding: 8px 10px; text-align: left; font-size: 13px; color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.rule > :first-child { grid-column: 1 / -1; }
 .rule strong { color: var(--text); font-weight: 600; }
+.rule-edit { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-hover); font-weight: 600; }
+.rule-edit svg { width: 15px; height: 15px; }
+.rule:hover, .rule:focus-visible { background: var(--accent-soft); border-color: var(--accent); }
 
 /* Réglages : fréquence des versions */
 .every { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 8px; font-size: 13px; color: var(--muted); }

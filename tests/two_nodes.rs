@@ -109,6 +109,68 @@ async fn pair_share_sync_and_conflicts() {
     wait_for("choix de A appliqué sur B", || read(&db.join("hello.txt")).as_deref() == Some(b"choix A")).await;
     wait_for("conflit levé sur B", || b.snapshot()["conflicts"].as_array().unwrap().is_empty()).await;
     assert_eq!(read(&da.join("hello.txt")).as_deref(), Some(&b"choix A"[..]));
+
+    // Changer de règle depuis B doit aussi traiter un conflit déjà en attente.
+    set_paused(&[&a, &b], &fid, true).await;
+    std::fs::write(da.join("hello.txt"), "A modifié").unwrap();
+    std::fs::write(db.join("hello.txt"), "B prioritaire").unwrap();
+    set_paused(&[&a, &b], &fid, false).await;
+    wait_for("conflit sur les deux machines", || {
+        a.snapshot()["conflicts"][0]["peer_id"] == b.identity.id && b.snapshot()["conflicts"][0]["peer_id"] == a.identity.id
+    }).await;
+    b.update_share(&fid, &a.identity.id, ConflictPolicy::PreferLocal, Some(ConflictPolicy::Ask)).unwrap();
+    wait_for("B gagne sans nouvelle modification", || {
+        read(&da.join("hello.txt")).as_deref() == Some(b"B prioritaire")
+            && a.snapshot()["conflicts"].as_array().unwrap().is_empty()
+            && b.snapshot()["conflicts"].as_array().unwrap().is_empty()
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_follows_the_share_in_both_directions_and_after_reconnect() {
+    use ConflictPolicy::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = node(&tmp.path().join("home-a")).await;
+    let b = node(&tmp.path().join("home-b")).await;
+    let (aid, bid) = (&a.identity.id, &b.identity.id);
+    a.pair_with(&format!("127.0.0.1:{}", b.sync_port())).await.unwrap();
+    wait_for("appairage", || b.snapshot()["pairings"][0]["incoming"] == true).await;
+    b.respond_pairing(aid, true).unwrap();
+    wait_for("connexion", || a.peers.lock().contains_key(bid)).await;
+
+    let mut ids = Vec::new();
+    for label in ["Projet", "Autre"] {
+        let da = tmp.path().join("A").join(label);
+        let db = tmp.path().join("B").join(label);
+        let id = a.add_folder(label, da.to_str().unwrap(), syncfiles::config::FolderMode::SendReceive).await.unwrap();
+        a.share_folder(&id, bid, Newest).unwrap();
+        wait_for("invitation", || b.snapshot()["invitations"][0]["folder_id"] == id).await;
+        b.accept_invitation(aid, &id, db.to_str().unwrap(), None).await.unwrap();
+        wait_for("partage accepté", || a.config.lock().folder(&id).unwrap().link(bid).unwrap().accepted).await;
+        ids.push(id);
+    }
+    let id = &ids[0];
+    let rule = |app: &App, peer: &str, folder: &str| app.config.lock().folder(folder).unwrap().link(peer).unwrap().policy;
+    a.update_share(id, bid, PreferLocal, Some(Newest)).unwrap();
+    wait_for("priorité à A", || rule(&b, aid, id) == PreferRemote).await;
+    assert!(b.update_share(id, aid, Ask, Some(Newest)).is_err(), "fenêtre obsolète");
+    b.update_share(id, aid, PreferLocal, Some(PreferRemote)).unwrap();
+    wait_for("priorité à B", || rule(&a, bid, id) == PreferRemote).await;
+
+    a.peers.lock()[bid].close.notify_one();
+    wait_for("hors ligne", || a.peers.lock().is_empty() && b.peers.lock().is_empty()).await;
+    a.update_share(id, bid, KeepBoth, Some(PreferRemote)).unwrap();
+    let saved = syncfiles::config::Config::load(&a.opts.home).unwrap();
+    assert_eq!(saved.folder(id).unwrap().link(bid).unwrap().policy, KeepBoth);
+    assert_eq!(rule(&b, aid, id), PreferLocal);
+    b.dial_now.notify_one();
+    wait_for("règle transmise à la reconnexion", || rule(&b, aid, id) == KeepBoth).await;
+    assert_eq!(rule(&a, bid, id), KeepBoth);
+    assert_eq!(rule(&a, bid, &ids[1]), Newest);
+    assert_eq!(rule(&b, aid, &ids[1]), Newest);
+    a.unshare_folder(id, bid);
+    assert!(a.update_share(id, bid, Ask, Some(KeepBoth)).is_err());
+    assert!(a.config.lock().folder(id).unwrap().links.is_empty());
 }
 
 /// Une machine a oublié l'autre : l'invitation ne peut pas passer tant qu'elles ne sont pas réassociées.

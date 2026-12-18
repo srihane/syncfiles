@@ -52,8 +52,19 @@ pub struct DeviceConfig {
 pub struct FolderLink {
     pub device_id: String,
     pub policy: ConflictPolicy,
+    /// Dernière modification de la règle de ce partage, en millisecondes.
+    #[serde(default)]
+    pub policy_revision: u64,
     /// `false` tant que l'autre machine n'a pas accepté l'invitation.
     pub accepted: bool,
+}
+
+impl FolderLink {
+    pub fn change_policy(&mut self, policy: ConflictPolicy) {
+        self.policy = policy;
+        // Une modification vue puis remplacée reste ordonnée même si les horloges diffèrent.
+        self.policy_revision = (chrono::Utc::now().timestamp_millis() as u64).max(self.policy_revision.saturating_add(1));
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

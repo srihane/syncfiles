@@ -8,6 +8,7 @@ pub mod net;
 pub mod remote_desktop;
 pub mod snapshot;
 pub mod sync;
+mod update;
 pub mod web;
 
 pub use app::{App, Options};

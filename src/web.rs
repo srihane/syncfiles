@@ -53,6 +53,8 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) {
         .route("/api/events", get(events))
         .route("/api/me", post(set_name))
         .route("/api/quit", post(quit))
+        .route("/api/update/check", post(check_update))
+        .route("/api/update/install", post(install_update))
         .route("/api/autostart", post(set_autostart))
         .route("/api/settings/versions", post(set_versions))
         .route("/api/browse", get(browse))
@@ -131,6 +133,20 @@ async fn set_name(State(app): AppState, Json(b): Json<NameBody>) -> ApiResult {
 
 async fn quit(State(app): AppState) -> ApiResult {
     app.quit();
+    ok()
+}
+
+async fn check_update(State(app): AppState, Json(_): Json<Value>) -> ApiResult {
+    Ok(Json(json!(crate::update::check(&app).await?)))
+}
+
+#[derive(Deserialize)]
+struct InstallUpdate {
+    version: String,
+}
+
+async fn install_update(State(app): AppState, Json(b): Json<InstallUpdate>) -> ApiResult {
+    crate::update::install(app, b.version).await?;
     ok()
 }
 
@@ -284,10 +300,11 @@ async fn remove_folder(State(app): AppState, Path(id): Path<String>) -> ApiResul
 struct ShareBody {
     device_id: String,
     policy: ConflictPolicy,
+    previous_policy: Option<ConflictPolicy>,
 }
 
 async fn share(State(app): AppState, Path(id): Path<String>, Json(b): Json<ShareBody>) -> ApiResult {
-    app.share_folder(&id, &b.device_id, b.policy)?;
+    app.update_share(&id, &b.device_id, b.policy, b.previous_policy)?;
     ok()
 }
 

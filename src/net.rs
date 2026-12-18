@@ -37,7 +37,12 @@ pub enum Msg {
     ShareAccepted { folder_id: String },
     ShareDeclined { folder_id: String },
     Unshare { folder_id: String },
-    PolicyUpdate { folder_id: String, policy: ConflictPolicy },
+    PolicyUpdate {
+        folder_id: String,
+        policy: ConflictPolicy,
+        #[serde(skip)] // Extension facultative de la trame, voir write_msg et read_msg.
+        revision: u64,
+    },
     Index { folder_id: String, files: Vec<FileInfo>, reset: bool },
     Request { id: u64, folder_id: String, path: String, offset: u64, size: u32 },
     Response {
@@ -61,7 +66,11 @@ pub enum Msg {
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> {
-    let bytes = postcard::to_stdvec(m)?;
+    let mut bytes = postcard::to_stdvec(m)?;
+    // Les anciennes versions lisent le même message et ignorent les octets de fin.
+    if let Msg::PolicyUpdate { revision, .. } = m {
+        bytes.extend_from_slice(&revision.to_le_bytes());
+    }
     w.write_u32(bytes.len() as u32).await?;
     w.write_all(&bytes).await?;
     w.flush().await?;
@@ -75,7 +84,13 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg> {
     }
     let mut buf = vec![0; n];
     r.read_exact(&mut buf).await?;
-    Ok(postcard::from_bytes(&buf)?)
+    let (mut msg, tail) = postcard::take_from_bytes(&buf)?;
+    if let Msg::PolicyUpdate { revision, .. } = &mut msg {
+        if !tail.is_empty() {
+            *revision = u64::from_le_bytes(tail.try_into()?);
+        }
+    }
+    Ok(msg)
 }
 
 // --- TLS ---------------------------------------------------------------------
@@ -346,4 +361,25 @@ where
     app.unregister_peer(&peer);
     info!("déconnecté de {name}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn policy_frames_remain_compatible_with_unversioned_peers() {
+        let policy = ConflictPolicy::PreferRemote;
+        let msg = Msg::PolicyUpdate { folder_id: "test".into(), policy, revision: 42 };
+        let mut frame = Vec::new();
+        write_msg(&mut frame, &msg).await.unwrap();
+        assert!(matches!(read_msg(&mut &frame[..]).await.unwrap(), Msg::PolicyUpdate { revision: 42, .. }));
+        // La version 0.9 lit les deux premiers champs et ignore l'extension.
+        let old: Msg = postcard::from_bytes(&frame[4..]).unwrap();
+        assert!(matches!(old, Msg::PolicyUpdate { policy: ConflictPolicy::PreferRemote, revision: 0, .. }));
+        let bytes = postcard::to_stdvec(&old).unwrap();
+        let mut legacy = (bytes.len() as u32).to_be_bytes().to_vec();
+        legacy.extend(bytes);
+        assert!(matches!(read_msg(&mut &legacy[..]).await.unwrap(), Msg::PolicyUpdate { revision: 0, .. }));
+    }
 }

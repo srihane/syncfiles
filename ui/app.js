@@ -39,10 +39,10 @@ const POLICY_IDS = ["keep_both", "newest", "prefer_local", "prefer_remote", "ask
 function policyInfo(id, peer) {
   const other = peer ? `« ${esc(peer)} »` : "L'autre machine";
   return {
-    keep_both: ["Garder les deux", "Aucune perte : l'autre version est conservée sous un nom « sync-conflict »."],
+    keep_both: ["Garder les deux", "La version la plus récente garde son nom. L’autre est enregistrée avec la mention « sync-conflict »."],
     newest: ["La plus récente gagne", "La version modifiée en dernier remplace l'autre."],
-    prefer_local: [`« ${esc(myName())} » gagne`, "Cette machine : sa version est toujours prioritaire."],
-    prefer_remote: [`<span data-peer-name>${other}</span> gagne`, "L'autre machine : sa version est toujours prioritaire."],
+    prefer_local: [`« ${esc(myName())} » gagne`, "La version de cette machine est prioritaire."],
+    prefer_remote: [`<span data-peer-name>${other}</span> gagne`, "La version de l’autre machine est prioritaire."],
     ask: ["Me demander", "Vous choisissez vous-même à chaque conflit."],
   }[id] || [esc(id), ""];
 }
@@ -112,6 +112,7 @@ let lastJson = "";
 let tab = (() => { try { return localStorage.getItem("tab") || "folders"; } catch { return "folders"; } })();
 let openMenu = null;
 let stopped = false;
+let deferredVersion = null;
 
 async function refresh() {
   if (stopped) return;
@@ -185,6 +186,16 @@ function renderHeader() {
 
 function renderRequests() {
   const out = [];
+  if (S.update?.available && S.update.latest !== deferredVersion) {
+    out.push(`<div class="request">
+      <div class="r-icon">${I.down}</div>
+      <div class="grow"><div class="r-title">SyncFiles ${esc(S.update.latest)} est disponible</div>
+        <div class="r-sub">Version installée sur cette machine · ${esc(S.version)}</div></div>
+      <div class="actions">
+        <button class="btn" data-action="update-later">Plus tard</button>
+        <button class="btn primary" data-action="update">${S.update.installable ? "Mettre à jour…" : "Voir la version"}</button>
+      </div></div>`);
+  }
   for (const p of S.pairings) {
     if (p.incoming) {
       out.push(`<div class="request">
@@ -302,7 +313,11 @@ function renderFolders() {
       : `<span class="chip" title="${l.online ? "En ligne" : "Hors ligne"}">
         <span class="dot ${l.online ? "on" : ""}"></span>${esc(l.name || "Machine")}${l.accepted ? "" : `<span class="soft">· invitée</span>`}</span>`).join("");
     const rules = f.links.filter((l) => l.accepted).map((l) =>
-      `<div class="rule">Conflit avec « ${esc(l.name || "Machine")} » : <strong>${policyName(l.policy, l.name)}</strong></div>`).join("");
+      `<button class="rule" data-action="edit-policy" data-folder="${esc(f.id)}" data-device="${esc(l.device_id)}" aria-haspopup="dialog">
+        <span>Conflit avec « ${esc(l.name || "Machine")} »</span>
+        <strong>${policyName(l.policy, l.name)}</strong>
+        <span class="rule-edit">${I.edit} Modifier</span>
+      </button>`).join("");
     const menu = openMenu === f.id ? `<div class="menu">
         <button data-action="share" data-id="${f.id}">${I.share} Partager avec une machine</button>
         <button data-action="versions" data-id="${f.id}">${I.history} Historique des versions</button>
@@ -614,7 +629,7 @@ function shareDialog(folderId) {
   bindOptions(m.el);
   $("[data-device]", m.el)?.addEventListener("change", (e) => {
     const d = others.find((x) => x.id === e.target.value);
-    m.el.querySelectorAll("[data-peer-name]").forEach((el) => { el.textContent = `« ${d.name} »`; });
+    m.el.querySelectorAll(".options [data-peer-name]").forEach((el) => { el.textContent = `« ${d.name} »`; });
   });
   m.el.addEventListener("click", async (e) => {
     const un = e.target.closest("[data-unlink]");
@@ -623,7 +638,7 @@ function shareDialog(folderId) {
       if (await run(() => api("POST", `/api/folders/${folderId}/unshare`, { device_id: un.dataset.unlink }), "Partage retiré")) m.close();
     } else if (ed) {
       m.close();
-      editPolicy(folderId, linked.get(ed.dataset.edit));
+      editPolicy(folderId, ed.dataset.edit);
     } else if (e.target.closest("[data-share]")) {
       const device_id = $("[data-device]", m.el).value;
       const policy = m.el.querySelector("input[name=policy]:checked").value;
@@ -635,14 +650,28 @@ function shareDialog(folderId) {
   });
 }
 
-function editPolicy(folderId, link) {
-  const m = modal(`${head("Règle en cas de conflit", `Avec « ${esc(link.name)} ». L'autre machine est mise à jour automatiquement.`)}
-    <div class="modal-body">${policyOptions("policy", link.policy, link.name)}</div>
-    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-save>Enregistrer</button></div>`);
+function editPolicy(folderId, deviceId) {
+  const folder = S.folders.find((f) => f.id === folderId);
+  const link = folder?.links.find((l) => l.device_id === deviceId);
+  if (!link) return toast("Ce partage n’existe plus.", true);
+  const info = link.online ? "La règle s’applique aux deux machines." : "La règle sera transmise à la reconnexion.";
+  const pending = S.conflicts.some((c) => c.folder_id === folderId && c.peer_id === deviceId);
+  const m = modal(`${head("Règle en cas de conflit", `« ${esc(folder.label)} » avec « ${esc(link.name)} ». ${info}`)}
+    <div class="modal-body">
+      ${pending ? '<p class="notice">La nouvelle règle s’appliquera aussi aux conflits en attente avec cette machine.</p>' : ""}
+      ${policyOptions("policy", link.policy, link.name)}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Annuler</button><button class="btn primary" data-save disabled>Enregistrer</button></div>`);
   bindOptions(m.el);
-  $("[data-save]", m.el).addEventListener("click", async () => {
-    const policy = m.el.querySelector("input[name=policy]:checked").value;
-    if (await run(() => api("POST", `/api/folders/${folderId}/share`, { device_id: link.device_id, policy }), "Règle enregistrée")) m.close();
+  const save = $("[data-save]", m.el);
+  const selected = () => $("input[name=policy]:checked", m.el);
+  selected().focus();
+  m.el.addEventListener("change", () => { save.disabled = selected().value === link.policy; });
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    const body = { device_id: deviceId, policy: selected().value, previous_policy: link.policy };
+    if (await run(() => api("POST", `/api/folders/${encodeURIComponent(folderId)}/share`, body), "Règle enregistrée")) m.close();
+    else save.disabled = false;
   });
 }
 
@@ -1063,6 +1092,44 @@ function pairByAddress() {
 const everyShort = (mn) => (mn % 60 === 0 ? `${mn / 60} h` : `${mn} min`);
 const everyLabel = (mn) => (mn === 60 ? "chaque heure" : `toutes les ${everyShort(mn)}`);
 
+function updateDialog(update) {
+  const version = update.latest;
+  const m = modal(`${head(`SyncFiles ${esc(version)} est disponible`, `Version actuelle sur « ${esc(myName())} » · ${esc(S.version)}`)}
+    <div class="modal-body">
+      <div data-progress role="status">${update.installable
+        ? "SyncFiles téléchargera la mise à jour, vérifiera son intégrité puis redémarrera sur cette machine. Vos dossiers et vos réglages seront conservés."
+        : "L’installation automatique est indisponible pour cette version sur cette machine."}</div>
+      <p><a class="release-link" href="https://github.com/srihane/syncfiles/releases/tag/v${encodeURIComponent(version)}" target="_blank" rel="noopener noreferrer">Notes de version et téléchargement manuel ↗</a></p>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Fermer</button>
+      ${update.installable ? '<button class="btn primary" data-install>Installer et redémarrer</button>' : ""}</div>`);
+  const install = $("[data-install]", m.el);
+  const progress = $("[data-progress]", m.el);
+  install?.addEventListener("click", async () => {
+    install.disabled = true;
+    progress.textContent = "Téléchargement et vérification de la mise à jour…";
+    try {
+      await api("POST", "/api/update/install", { version });
+    } catch (e) {
+      progress.textContent = e.message;
+      install.disabled = false;
+      if (!m.el.isConnected) toast(e.message, true);
+      return;
+    }
+    progress.textContent = "Redémarrage de SyncFiles…";
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      try {
+        if ((await api("GET", "/api/state")).version === version) {
+          location.reload();
+          return;
+        }
+      } catch { /* Le service redémarre. */ }
+    }
+    progress.textContent = "La mise à jour est installée. Relancez SyncFiles si la connexion ne revient pas.";
+  });
+}
+
 function settingsDialog() {
   // Fréquence affichée en heures si elle tombe juste, sinon en minutes.
   const every = S.versions?.every_minutes ?? 60;
@@ -1070,6 +1137,11 @@ function settingsDialog() {
   const everyValue = every / everyUnit;
   const m = modal(`${head("Réglages")}
     <div class="modal-body" style="padding-top:6px">
+      <div class="switch-row">
+        <div class="grow"><div class="title">Mises à jour</div>
+          <div class="sub" data-update-status role="status">SyncFiles ${esc(S.version)}${S.update?.available ? " · Version " + esc(S.update.latest) + " disponible" : ""}</div></div>
+        <button class="btn" data-update>${S.update?.available ? "Voir la version" : "Vérifier"}</button>
+      </div>
       <div class="switch-row">
         <div class="grow"><div class="title">Nom de cette machine</div><div class="sub">${esc(S.me.name)}</div></div>
         <button class="btn" data-rename>Renommer</button>
@@ -1100,6 +1172,28 @@ function settingsDialog() {
         <button class="btn danger-solid" data-quit>${I.power} Arrêter</button>
       </div>
     </div>`);
+  const check = $("[data-update]", m.el);
+  check.addEventListener("click", async () => {
+    const status = $("[data-update-status]", m.el);
+    check.disabled = true;
+    status.textContent = "Vérification sur GitHub…";
+    try {
+      const update = await api("POST", "/api/update/check", {});
+      refresh();
+      if (!m.el.isConnected) return;
+      if (update.available) {
+        m.close();
+        updateDialog(update);
+      } else {
+        status.textContent = `SyncFiles ${S.version} est à jour.`;
+        check.textContent = "Vérifier";
+      }
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      check.disabled = false;
+    }
+  });
   $("[data-autostart]", m.el).addEventListener("change", (e) =>
     run(() => api("POST", "/api/autostart", { enabled: e.target.checked }),
       e.target.checked ? "SyncFiles se lancera au démarrage" : "Lancement au démarrage désactivé"));
@@ -1126,6 +1220,8 @@ const actions = {
   rename: () => textPrompt("Nom de cette machine", "C'est le nom que verront vos autres machines.", "Nom", S.me.name,
     (name) => run(() => api("POST", "/api/me", { name }), "Nom enregistré")),
   settings: () => settingsDialog(),
+  update: () => updateDialog(S.update),
+  "update-later": () => { deferredVersion = S.update.latest; renderRequests(); },
   quit: () => confirmDialog("Arrêter SyncFiles ?", "La synchronisation s'arrête sur cette machine jusqu'à ce que vous relanciez SyncFiles.", "Arrêter",
     async () => {
       try { await api("POST", "/api/quit"); } catch { /* le serveur s'arrête : réponse parfois coupée */ }
@@ -1134,6 +1230,7 @@ const actions = {
     }),
   "add-folder": () => addFolderWizard(),
   share: (d) => shareDialog(d.id),
+  "edit-policy": (d) => editPolicy(d.folder, d.device),
   open: (d) => run(() => api("POST", `/api/folders/${d.id}/open`)),
   rescan: (d) => run(() => api("POST", `/api/folders/${d.id}/rescan`), "Analyse lancée"),
   "reset-folder": (d) => resetDialog(d.id),
