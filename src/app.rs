@@ -365,6 +365,18 @@ impl App {
         self.opts.home.join("index").join(format!("{folder_id}.bin"))
     }
 
+    fn checkpoint_path(&self, id: &str) -> PathBuf {
+        self.index_path(id).with_extension("scan-v1")
+    }
+
+    fn clear_checkpoint(&self, id: &str) {
+        if let Err(e) = std::fs::remove_file(self.checkpoint_path(id)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("nettoyage du journal d'analyse : {e}");
+            }
+        }
+    }
+
     pub fn log_activity(&self, folder: &str, path: &str, kind: &str, device: &str) {
         let mut a = self.activity.lock();
         a.push_front(Activity { time: now(), folder: folder.into(), path: path.into(), kind: kind.into(), device: device.into() });
@@ -1380,7 +1392,7 @@ impl App {
         self.emit();
     }
 
-    async fn scan_with_status(self: &Arc<Self>, folder: &Arc<Folder>, root: PathBuf, prev: Index) -> Result<Vec<FileInfo>> {
+    async fn scan_with_status(self: &Arc<Self>, folder: &Arc<Folder>, root: PathBuf, prev: Index, checkpoint: Option<PathBuf>) -> Result<Vec<FileInfo>> {
         self.set_status(folder, |s| {
             s.state = "scanning".into();
             s.error = None;
@@ -1392,7 +1404,7 @@ impl App {
         let result = tokio::task::spawn_blocking(move || {
             let (mut files, mut bytes) = (0u64, 0u64);
             let mut last = std::time::Instant::now();
-            index::scan_with_progress(&root, &prev, app.identity.short, |size| {
+            index::scan_with_progress(&root, &prev, app.identity.short, checkpoint.as_deref(), |size| {
                 files += 1;
                 bytes += size;
                 // Une notification par seconde suffit, même sur les petits fichiers.
@@ -1427,15 +1439,16 @@ impl App {
         }
         let guard = f.op.lock().await;
         let prev = f.index.lock().clone();
-        let Ok(changed) = self.scan_with_status(&f, cfg.path.clone(), prev).await else { return };
+        let Ok(changed) = self.scan_with_status(&f, cfg.path.clone(), prev, Some(self.checkpoint_path(id))).await else { return };
         let (files, bytes) = {
             let mut idx = f.index.lock();
             for e in &changed {
                 idx.files.insert(e.path.clone(), e.clone());
             }
-            if !changed.is_empty() {
-                if let Err(e) = idx.save(&self.index_path(id)) {
-                    warn!("sauvegarde de l'index : {e}");
+            if !changed.is_empty() || self.checkpoint_path(id).exists() {
+                match idx.save(&self.index_path(id)) {
+                    Ok(()) => self.clear_checkpoint(id),
+                    Err(e) => warn!("sauvegarde de l'index : {e}"),
                 }
             }
             idx.stats()
@@ -1477,7 +1490,8 @@ impl App {
         f.remote.lock().clear();
         f.conflicts.lock().clear();
         let me = self.identity.short;
-        let mut files = self.scan_with_status(&f, cfg.path.clone(), Index::default()).await?;
+        self.clear_checkpoint(id);
+        let mut files = self.scan_with_status(&f, cfg.path.clone(), Index::default(), None).await?;
         // Une version neuve plus grande que toutes nos anciennes : les vieilles suppressions
         // gardées par les autres machines ne l'emportent pas, et leurs propres modifications
         // restent concurrentes (fusion si identiques, règle de conflit sinon).
@@ -1778,6 +1792,7 @@ impl App {
         self.save_config();
         self.folders.lock().remove(id);
         let _ = std::fs::remove_file(self.index_path(id));
+        self.clear_checkpoint(id);
         for link in &cfg.links {
             if let Some(p) = self.peer(&link.device_id) {
                 p.send(Msg::Unshare { folder_id: id.into() });

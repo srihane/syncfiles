@@ -549,6 +549,8 @@ Une modification l'emporte toujours sur une suppression concurrente (avec « Gar
 - **Transport** : TLS 1.3 mutuel. Seules les machines associées peuvent échanger.
 - **Découverte** : mDNS (`_syncfiles._tcp.local`) sur le réseau local, ou association par adresse IP.
 - **Index** : par fichier, taille, date, hash BLAKE3, blocs de 128 Ko et *version vector*. Seuls les blocs manquants sont transférés, puis vérifiés et écrits de façon atomique (fichier temporaire + renommage).
+- **Analyse et reprise** — SyncFiles lit jusqu’à quatre petits fichiers en parallèle (128 Kio maximum chacun). Les gros fichiers sont lus un à un. Pendant une analyse normale, les nouvelles empreintes sont enregistrées localement dans le dossier `index` de la configuration, par lots de 512 fichiers, de 256 Mio ou après 5 secondes, au premier seuil atteint à la fin d’un fichier.
+- **Après une interruption** — Le compteur repart de zéro pour vérifier les chemins, tailles et dates de modification. SyncFiles réutilise les empreintes des fichiers inchangés. Le journal reste privé et disparaît après l’enregistrement de l’index complet. Une réinitialisation volontaire force une nouvelle lecture.
 - **Détection** : surveillance du disque (FSEvents/inotify) + nouvelle analyse toutes les 60 s.
 - **Sécurité des données** : un fichier modifié localement mais pas encore analysé n'est jamais écrasé ; une erreur de lecture du disque n'est jamais interprétée comme une suppression.
 - **Ligne de commande** : chaque commande `syncfiles …` dialogue avec le service en HTTP sur `127.0.0.1:<ui-port>`, avec la même API que l'interface.
