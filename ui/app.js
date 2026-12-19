@@ -168,6 +168,7 @@ function globalStatus() {
   if (fs.some((f) => f.status.state === "error")) return ["err", "Un problème est survenu"];
   if (S.conflicts.length) return ["warn", "Conflit à résoudre"];
   if (fs.some((f) => f.status.state === "syncing")) return ["syncing", "Synchronisation…"];
+  if (fs.some((f) => !f.paused && f.status.state === "scanning")) return ["syncing", "Analyse en cours…"];
   const paused = fs.filter((f) => f.paused).length;
   if (paused) return ["warn", paused > 1 ? `${paused} dossiers en pause` : "Dossier en pause"];
   if (!fs.length) return ["", "Prêt"];
@@ -281,7 +282,11 @@ function folderState(f) {
     const pct = st.need_bytes ? Math.min(99, Math.round((st.done_bytes / st.need_bytes) * 100)) : 0;
     return ["syncing", `Synchronisation… ${pct} %`, `${plural(st.need_files, "fichier")} restant${st.need_files > 1 ? "s" : ""}`, pct];
   }
-  if (st.state === "scanning" && !st.files) return ["syncing", "Analyse du dossier…", ""];
+  if (st.state === "scanning") {
+    const n = st.scan_files || 0;
+    const progress = n ? `${plural(n, "fichier")} parcouru${n > 1 ? "s" : ""} · ${bytes(st.scan_bytes)}` : "";
+    return ["syncing", "Analyse du dossier…", progress];
+  }
   const size = `${plural(st.files, "fichier")} · ${bytes(st.bytes)}`;
   const conflicts = S.conflicts.filter((c) => c.folder_id === f.id).length;
   if (conflicts) return ["warn", `${plural(conflicts, "conflit")} à résoudre`, size];

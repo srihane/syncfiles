@@ -628,10 +628,15 @@ fn status(cli: &Cli) -> Result<()> {
             .map(|l| format!("{}{}", str_of(&l["name"]), if l["online"].as_bool() == Some(true) { "" } else { " (hors ligne)" }))
             .collect();
         println!("  {}  —  {}", str_of(&f["label"]), str_of(&f["path"]));
+        let (files, bytes) = if st["state"] == "scanning" && !f["paused"].as_bool().unwrap_or(false) {
+            (&st["scan_files"], &st["scan_bytes"])
+        } else {
+            (&st["files"], &st["bytes"])
+        };
         println!(
             "      {state} · {} fichiers · {}{}",
-            st["files"].as_u64().unwrap_or(0),
-            human_bytes(st["bytes"].as_u64().unwrap_or(0)),
+            files.as_u64().unwrap_or(0),
+            human_bytes(bytes.as_u64().unwrap_or(0)),
             if links.is_empty() { String::new() } else { format!(" · avec {}", links.join(", ")) }
         );
     }

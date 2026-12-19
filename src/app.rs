@@ -75,6 +75,9 @@ pub struct FolderStatus {
     pub need_files: u64,
     pub need_bytes: u64,
     pub done_bytes: u64,
+    // Progression du parcours en cours, distincte du dernier index enregistré.
+    pub scan_files: u64,
+    pub scan_bytes: u64,
     pub error: Option<String>,
     pub last_sync: Option<i64>,
     pub files: u64,
@@ -1377,6 +1380,45 @@ impl App {
         self.emit();
     }
 
+    async fn scan_with_status(self: &Arc<Self>, folder: &Arc<Folder>, root: PathBuf, prev: Index) -> Result<Vec<FileInfo>> {
+        self.set_status(folder, |s| {
+            s.state = "scanning".into();
+            s.error = None;
+            s.scan_files = 0;
+            s.scan_bytes = 0;
+        });
+        let app = self.clone();
+        let f = folder.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let (mut files, mut bytes) = (0u64, 0u64);
+            let mut last = std::time::Instant::now();
+            index::scan_with_progress(&root, &prev, app.identity.short, |size| {
+                files += 1;
+                bytes += size;
+                // Une notification par seconde suffit, même sur les petits fichiers.
+                if last.elapsed() >= Duration::from_secs(1) {
+                    app.set_status(&f, |s| {
+                        s.scan_files = files;
+                        s.scan_bytes = bytes;
+                    });
+                    last = std::time::Instant::now();
+                }
+            })
+        })
+        .await
+        .context("Analyse interrompue")
+        .and_then(|r| r);
+        if let Err(e) = &result {
+            self.set_status(folder, |s| {
+                s.state = "error".into();
+                s.error = Some(e.to_string());
+                s.scan_files = 0;
+                s.scan_bytes = 0;
+            });
+        }
+        result
+    }
+
     pub async fn scan_folder(self: &Arc<Self>, id: &str) {
         let Some(f) = self.folder(id) else { return };
         let Some(cfg) = self.folder_cfg(id) else { return };
@@ -1384,22 +1426,8 @@ impl App {
             return;
         }
         let guard = f.op.lock().await;
-        self.set_status(&f, |s| s.state = "scanning".into());
         let prev = f.index.lock().clone();
-        let root = cfg.path.clone();
-        let me = self.identity.short;
-        let result = tokio::task::spawn_blocking(move || index::scan(&root, &prev, me)).await;
-        let changed = match result {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                self.set_status(&f, |s| {
-                    s.state = "error".into();
-                    s.error = Some(e.to_string());
-                });
-                return;
-            }
-            Err(_) => return,
-        };
+        let Ok(changed) = self.scan_with_status(&f, cfg.path.clone(), prev).await else { return };
         let (files, bytes) = {
             let mut idx = f.index.lock();
             for e in &changed {
@@ -1416,6 +1444,8 @@ impl App {
         self.set_status(&f, |s| {
             s.state = "idle".into();
             s.error = None;
+            s.scan_files = 0;
+            s.scan_bytes = 0;
             s.files = files;
             s.bytes = bytes;
         });
@@ -1446,21 +1476,8 @@ impl App {
         }
         f.remote.lock().clear();
         f.conflicts.lock().clear();
-        self.set_status(&f, |s| s.state = "scanning".into());
-
-        let root = cfg.path.clone();
         let me = self.identity.short;
-        let scanned = tokio::task::spawn_blocking(move || index::scan(&root, &Index::default(), me)).await?;
-        let mut files = match scanned {
-            Ok(files) => files,
-            Err(e) => {
-                self.set_status(&f, |s| {
-                    s.state = "error".into();
-                    s.error = Some(e.to_string());
-                });
-                return Err(e);
-            }
-        };
+        let mut files = self.scan_with_status(&f, cfg.path.clone(), Index::default()).await?;
         // Une version neuve plus grande que toutes nos anciennes : les vieilles suppressions
         // gardées par les autres machines ne l'emportent pas, et leurs propres modifications
         // restent concurrentes (fusion si identiques, règle de conflit sinon).

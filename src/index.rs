@@ -247,6 +247,16 @@ pub fn hash_file(path: &Path) -> io::Result<([u8; 32], Vec<Block>)> {
 
 /// Parcourt le dossier et renvoie les entrées nouvelles, modifiées ou supprimées.
 pub fn scan(root: &Path, prev: &Index, me: u64) -> Result<Vec<FileInfo>> {
+    scan_with_progress(root, prev, me, |_| {})
+}
+
+/// Signale la taille de chaque fichier parcouru, y compris les entrées réutilisées.
+pub(crate) fn scan_with_progress(
+    root: &Path,
+    prev: &Index,
+    me: u64,
+    mut visited: impl FnMut(u64),
+) -> Result<Vec<FileInfo>> {
     if !root.is_dir() {
         bail!("Dossier introuvable : {}", root.display());
     }
@@ -278,6 +288,7 @@ pub fn scan(root: &Path, prev: &Index, me: u64) -> Result<Vec<FileInfo>> {
         seen.insert(rel.clone());
         if let Some(p) = prev.files.get(&rel) {
             if !p.deleted && p.size == size && p.mtime == mtime {
+                visited(size);
                 continue;
             }
         }
@@ -287,6 +298,7 @@ pub fn scan(root: &Path, prev: &Index, me: u64) -> Result<Vec<FileInfo>> {
         };
         let version = prev.files.get(&rel).map(|p| p.version.clone()).unwrap_or_default().bump(me);
         changed.push(FileInfo { path: rel, size, mtime, deleted: false, hash, blocks, version, modified_by: me });
+        visited(size);
     }
 
     // En cas d'erreur de lecture, on ne déduit aucune suppression : mieux vaut
@@ -325,6 +337,22 @@ mod tests {
         assert!(!valid_rel_path("../a"));
         assert!(!valid_rel_path("/etc/passwd"));
         assert!(!valid_rel_path("a//b"));
+    }
+
+    #[test]
+    fn scan_progress_counts_existing_and_new_files_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), "abc").unwrap();
+        let initial = scan(dir.path(), &Index::default(), 7).unwrap();
+        let prev = Index { files: initial.into_iter().map(|f| (f.path.clone(), f)).collect() };
+        fs::write(dir.path().join("b"), "hello").unwrap();
+        fs::write(dir.path().join(".DS_Store"), "ignored").unwrap();
+        let mut sizes = Vec::new();
+        let changed = scan_with_progress(dir.path(), &prev, 7, |n| sizes.push(n)).unwrap();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [3, 5]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, "b");
     }
 
     #[test]

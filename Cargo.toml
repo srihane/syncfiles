@@ -1,6 +1,6 @@
 [package]
 name = "syncfiles"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Synchronisation de dossiers entre machines, avec une interface web locale"
 

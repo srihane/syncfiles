@@ -571,7 +571,8 @@ Fichiers ignorés par défaut : `.DS_Store`, `Thumbs.db`, `desktop.ini`, `~$*`. 
 | `Code refusé` | Code faux, expiré (10 min), déjà utilisé, ou annulé après 5 erreurs : en créer un nouveau avec `syncfiles control code` |
 | `Invitation introuvable` (`control place`) | L'autre machine n'a pas (encore) reçu l'invitation, ou l'a déjà acceptée ou refusée : `syncfiles folder list` |
 | `Ce dossier est déjà synchronisé` | Le chemin choisi est déjà un dossier synchronisé sur cette machine : choisissez-en un autre |
-| Un dossier « à jour » auquel il manque des fichiers | ⋯ → Réinitialiser la synchro |
+| « Analyse du dossier… » | Le compteur indique les fichiers parcourus depuis le début de cette analyse et leur taille cumulée, y compris les fichiers inchangés. Le total de l’index est actualisé à la fin. |
+| Des fichiers semblent manquer | Attendez la fin de l’analyse et des transferts sur les deux machines. Vérifiez le dossier partagé, les règles de `.syncignore` et les journaux avant d’envisager une réinitialisation. |
 | La prise de main coupe un instant la connexion | L'autre machine a une version trop ancienne qui ne connaît pas la prise de main : mettez-la à jour |
 
 Journaux : `syncfiles.log` dans le dossier de configuration (ou `journalctl -u syncfiles` avec systemd, ou `syncfiles run` au premier plan).
@@ -593,6 +594,7 @@ Journaux : `syncfiles.log` dans le dossier de configuration (ou `journalctl -u s
 ## 14. Développement
 
 ```bash
+node --test tests/status.test.cjs   # affichage des états de synchronisation
 cargo test   # tests unitaires + tests d'intégration à deux nœuds (appairage, synchro, conflits, prise de main)
 ```
 
